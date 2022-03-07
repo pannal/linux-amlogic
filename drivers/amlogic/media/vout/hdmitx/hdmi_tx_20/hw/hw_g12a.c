@@ -766,40 +766,44 @@ static unsigned int g12_phy_array[] = {
 void set_phy_by_mode_g12(unsigned int mode)
 {
 	struct hdmitx_dev *hdev = get_hdmitx_device();
+	unsigned int cntl0, cntl5;
 
 	switch (mode) {
 	case HDMI_PHYPARA_6G: /* 5.94Gbps */
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL0,
-			     g12_phy_array[hdev->phy_idx]);
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL3, 0x2ab0ff3b);
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL5, 0x0000080b);
+		cntl0 = g12_phy_array[hdev->phy_idx];
+		cntl5 = 0x0000080b;
 		break;
 	case HDMI_PHYPARA_4p5G: /* 4.5Gbps*/
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL0, 0x37eb65d4);
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL3, 0x2ab0ff3b);
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL5, 0x0000080b);
+		cntl0 = 0x37eb65d4;
+		cntl5 = 0x0000080b;
 		break;
 	case HDMI_PHYPARA_3p7G: /* 3.7Gbps */
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL0, 0x37eb65c4);
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL3, 0x2ab0ff3b);
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL5, 0x0000080b);
+		cntl0 = 0x37eb65c4;
+		cntl5 = 0x0000080b;
 		break;
 	case HDMI_PHYPARA_3G: /* 2.97Gbps */
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL0, 0x33eb6272);
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL3, 0x2ab0ff3b);
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL5, 0x00000003);
+		cntl0 = 0x33eb6272;
+		cntl5 = 0x00000003;
 		break;
 	case HDMI_PHYPARA_270M: /* SD format, 480p/576p, 270Mbps */
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL0, 0x33eb5252);
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL3, 0x2ab0ff3b);
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL5, 0x00000003);
+		cntl0 = 0x33eb5252;
+		cntl5 = 0x00000003;
 		break;
 	case HDMI_PHYPARA_DEF: /* less than 2.97G */
 	default:
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL0, 0x33eb4262);
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL3, 0x2ab0ff3b);
-		hd_write_reg(P_HHI_HDMI_PHY_CNTL5, 0x00000003);
+		cntl0 = 0x33eb4262;
+		cntl5 = 0x00000003;
 		break;
 	}
+
+	/* G12B (SWPL-74148): replace the suspend clock selection (0x800)
+	 * before driving the link. Keep the original write order on G12A.
+	 */
+	if (hdev->chip_type == MESON_CPU_ID_G12B)
+		hd_write_reg(P_HHI_HDMI_PHY_CNTL5, cntl5);
+	hd_write_reg(P_HHI_HDMI_PHY_CNTL0, cntl0);
+	hd_write_reg(P_HHI_HDMI_PHY_CNTL3, 0x2ab0ff3b);
+	if (hdev->chip_type != MESON_CPU_ID_G12B)
+		hd_write_reg(P_HHI_HDMI_PHY_CNTL5, cntl5);
 }
 
