@@ -111,15 +111,14 @@ static bool set_hpll_hclk_v1(unsigned int m, unsigned int frac_val)
 			hd_write_reg(P_HHI_HDMI_PLL_CNTL4, 0x44331290);
 		}
 	} else {
-		if ((hdev->chip_type == MESON_CPU_ID_SM1) &&
-		    hdmitx_find_vendor_6g(hdev) &&
-		    ((hdev->para->vic == HDMI_3840x2160p50_16x9) ||
-		    (hdev->para->vic == HDMI_3840x2160p60_16x9) ||
-		    (hdev->para->vic == HDMI_3840x2160p50_64x27) ||
-		    (hdev->para->vic == HDMI_3840x2160p60_64x27) ||
-		    (hdev->para->vic == HDMI_4096x2160p50_256x135) ||
-		    (hdev->para->vic == HDMI_4096x2160p60_256x135)) &&
-		    (hdev->para->cs != COLORSPACE_YUV420)) {
+		/* Use the 6G tuning for integer 4K50/60 on the shared G12 PLL. */
+		if ((hdev->para->vic == HDMI_3840x2160p50_16x9 ||
+		     hdev->para->vic == HDMI_3840x2160p60_16x9 ||
+		     hdev->para->vic == HDMI_3840x2160p50_64x27 ||
+		     hdev->para->vic == HDMI_3840x2160p60_64x27 ||
+		     hdev->para->vic == HDMI_4096x2160p50_256x135 ||
+		     hdev->para->vic == HDMI_4096x2160p60_256x135) &&
+		    hdev->para->cs != COLORSPACE_YUV420) {
 			hd_write_reg(P_HHI_HDMI_PLL_CNTL3, 0x6a685c00);
 			hd_write_reg(P_HHI_HDMI_PLL_CNTL4, 0x11551293);
 		} else {
