@@ -72,10 +72,13 @@ struct meson_dwmac {
 	const struct meson_dwmac_data *data;
 	struct net_device *calibration_dev;
 	struct delayed_work calibration_timeout;
+	struct delayed_work calibration_reopen;
 	bool calibration_supported;
 	bool calibration_lease;
 	bool calibration_applied;
 	bool calibration_suspending;
+	bool calibration_reopen_pending;
+	int calibration_reopen_attempts;
 	unsigned long calibration_expires;
 	int calibration_error;
 	int calibration_index;
@@ -370,55 +373,79 @@ u32 mc_val;
 u32 cali_val;
 void __iomem *REG_ETH_reg0_addr;
 
+#define CALIBRATION_REOPEN_TRIES 3
+#define CALIBRATION_REOPEN_RETRIES 12
+
+/* Caller holds phy->lock. Refuses timings the PHY would double with its own delays. */
+static int meson_calibration_check(struct meson_dwmac *dwmac,
+				   struct phy_device *phy)
+{
+	int page, rx, tx, ret;
+
+	if (phy->phy_id != 0x001cc916 ||
+	    (int)phy->interface != dwmac->calibration_interface)
+		return -ENODEV;
+	page = phy_read(phy, 0x1f);
+	if (page < 0)
+		return page;
+	ret = phy_write(phy, 0x1f, 0xd08);
+	if (ret < 0)
+		return ret;
+	rx = phy_read(phy, 0x15);
+	tx = phy_read(phy, 0x11);
+	ret = phy_write(phy, 0x1f, page);
+	if (ret < 0)
+		return ret;
+	if (rx < 0 || tx < 0)
+		return rx < 0 ? rx : tx;
+	if ((rx & BIT(3)) || (tx & BIT(8)))
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+/* Caller holds phy->lock, which also serializes fix_mac_speed() from adjust_link. */
+static void meson_calibration_write(struct meson_dwmac *dwmac,
+				    struct phy_device *phy, int index, bool live)
+{
+	u32 config = dwmac->calibration_default_mc;
+	u32 delay = dwmac->calibration_default_delay;
+
+	if (index >= 0) {
+		config = index >= 16 ? 0x1629 : 0x1621;
+		delay = (index % 16) << 16;
+	}
+	/* A live link keeps the speed adjustment fix_mac_speed() already made. */
+	if (live && phy->link) {
+		if (index >= 0 && phy->speed != SPEED_1000)
+			config &= ~BIT(3);
+		else if (index < 0 && external_invert_flag)
+			config = phy->speed == SPEED_1000 ?
+				 config | BIT(3) : config & ~BIT(3);
+	}
+	writel(config, dwmac->reg);
+	writel(delay, dwmac->reg + REG_ETH_REG1_OFFSET);
+}
+
 static int meson_calibration_init(void *data, struct phy_device *phy)
 {
 	struct meson_dwmac *dwmac = data;
-	int page, rx, tx, ret;
-	u32 config, delay;
+	int ret;
 
 	if (!dwmac->calibration_supported)
 		return 0;
 	dwmac->calibration_generation++;
 	dwmac->calibration_applied = false;
-	if (!phy || phy->phy_id != 0x001cc916 ||
-	    (int)phy->interface != dwmac->calibration_interface) {
+	if (!phy) {
 		ret = -ENODEV;
 		goto report;
 	}
 
 	mutex_lock(&phy->lock);
-	page = phy_read(phy, 0x1f);
-	if (page < 0) {
-		ret = page;
-		goto unlock;
+	ret = meson_calibration_check(dwmac, phy);
+	if (!ret) {
+		meson_calibration_write(dwmac, phy, dwmac->calibration_index, false);
+		dwmac->calibration_applied = true;
 	}
-	ret = phy_write(phy, 0x1f, 0xd08);
-	if (ret < 0)
-		goto unlock;
-	rx = phy_read(phy, 0x15);
-	tx = phy_read(phy, 0x11);
-	ret = phy_write(phy, 0x1f, page);
-	if (ret < 0)
-		goto unlock;
-	if (rx < 0 || tx < 0) {
-		ret = rx < 0 ? rx : tx;
-		goto unlock;
-	}
-	if ((rx & BIT(3)) || (tx & BIT(8))) {
-		ret = -EOPNOTSUPP;
-		goto unlock;
-	}
-	config = dwmac->calibration_default_mc;
-	delay = dwmac->calibration_default_delay;
-	if (dwmac->calibration_index >= 0) {
-		config = dwmac->calibration_index >= 16 ? 0x1629 : 0x1621;
-		delay = (dwmac->calibration_index % 16) << 16;
-	}
-	writel(config, dwmac->reg);
-	writel(delay, dwmac->reg + REG_ETH_REG1_OFFSET);
-	dwmac->calibration_applied = true;
-	ret = 0;
-unlock:
 	mutex_unlock(&phy->lock);
 report:
 	dwmac->calibration_error = ret;
@@ -428,41 +455,103 @@ report:
 	return dwmac->calibration_index < 0 ? 0 : ret;
 }
 
-/* ndo_stop/open quiesces DMA and reapplies timing after PHY initialization. */
-static int meson_calibration_switch(struct meson_dwmac *dwmac, int index)
+/* Caller holds RTNL. Reopens an interface that resume could not bring back,
+ * retrying briefly and then from delayed work so a transient DMA allocation
+ * failure does not leave onboard Ethernet down until reboot.
+ */
+static int meson_calibration_reopen(struct meson_dwmac *dwmac)
 {
 	struct net_device *ndev = dwmac->calibration_dev;
-	bool running = netif_running(ndev);
-	int old = dwmac->calibration_index, ret;
+	int attempt, ret = 0;
 
-	if (running)
-		dev_close(ndev);
-	dwmac->calibration_index = index;
+	for (attempt = 0; attempt < CALIBRATION_REOPEN_TRIES; attempt++) {
+		if (attempt)
+			msleep(300);
+		ret = dev_open(ndev);
+		if (!ret)
+			break;
+	}
+	if (!ret) {
+		dwmac->calibration_reopen_pending = false;
+		dwmac->calibration_reopen_attempts = 0;
+		cancel_delayed_work(&dwmac->calibration_reopen);
+		return 0;
+	}
 	dwmac->calibration_applied = false;
-	if (!running)
-		return 0;
-	ret = dev_open(ndev);
-	if (!ret)
-		return 0;
-	dwmac->calibration_index = old;
-	if (dev_open(ndev))
-		dev_err(dwmac->dev, "Ethernet calibration rollback could not reopen interface\n");
+	dwmac->calibration_error = ret;
+	if (!dwmac->calibration_reopen_pending)
+		dwmac->calibration_reopen_attempts = 0;
+	dwmac->calibration_reopen_pending = true;
+	if (dwmac->calibration_reopen_attempts < CALIBRATION_REOPEN_RETRIES) {
+		dwmac->calibration_reopen_attempts++;
+		mod_delayed_work(system_wq, &dwmac->calibration_reopen, 5 * HZ);
+	} else {
+		dev_err(dwmac->dev, "Ethernet calibration could not reopen interface: %d\n", ret);
+	}
 	return ret;
 }
 
+/* Timing changes are written in place, like fix_mac_speed() does on link
+ * changes, so a scan never tears down and reallocates the DMA rings.
+ */
+static int meson_calibration_switch(struct meson_dwmac *dwmac, int index,
+				    bool checked)
+{
+	struct net_device *ndev = dwmac->calibration_dev;
+	struct stmmac_priv *priv = netdev_priv(ndev);
+	struct phy_device *phy = priv->phydev;
+	int ret;
+
+	if (dwmac->calibration_reopen_pending) {
+		dwmac->calibration_index = index;
+		return meson_calibration_reopen(dwmac);
+	}
+	if (!netif_running(ndev) || !phy) {
+		/* stmmac_open() applies and checks the timing on the next open. */
+		dwmac->calibration_index = index;
+		dwmac->calibration_applied = false;
+		return 0;
+	}
+	mutex_lock(&phy->lock);
+	ret = checked && index >= 0 ? meson_calibration_check(dwmac, phy) : 0;
+	if (!ret) {
+		dwmac->calibration_index = index;
+		meson_calibration_write(dwmac, phy, index, true);
+		dwmac->calibration_generation++;
+		dwmac->calibration_applied = true;
+	}
+	mutex_unlock(&phy->lock);
+	dwmac->calibration_error = ret;
+	if (ret)
+		dev_err(dwmac->dev, "Ethernet calibration apply failed: %d\n", ret);
+	return ret;
+}
+
+/* The accepted timing was already verified, so restoring it skips the PHY check. */
 static int meson_calibration_restore(struct meson_dwmac *dwmac)
 {
-	int ret = meson_calibration_switch(dwmac, dwmac->calibration_accepted);
+	return meson_calibration_switch(dwmac, dwmac->calibration_accepted, false);
+}
 
-	if (ret) {
-		/* A failed rollback must not leave an unverified scan candidate running. */
-		if (netif_running(dwmac->calibration_dev))
-			dev_close(dwmac->calibration_dev);
-		dwmac->calibration_index = dwmac->calibration_accepted;
-		dwmac->calibration_applied = false;
-		dwmac->calibration_error = ret;
+static void meson_calibration_retry(struct work_struct *work)
+{
+	struct meson_dwmac *dwmac = container_of(to_delayed_work(work),
+				struct meson_dwmac, calibration_reopen);
+	int ret;
+
+	rtnl_lock();
+	if (!dwmac->calibration_reopen_pending)
+		goto unlock;
+	if (dwmac->calibration_suspending) {
+		mod_delayed_work(system_wq, &dwmac->calibration_reopen, 5 * HZ);
+		goto unlock;
 	}
-	return ret;
+	if (!dwmac->calibration_lease)
+		dwmac->calibration_index = dwmac->calibration_accepted;
+	ret = meson_calibration_reopen(dwmac);
+	dev_warn(dwmac->dev, "Ethernet calibration reopen retry: %d\n", ret);
+unlock:
+	rtnl_unlock();
 }
 
 static void meson_calibration_expire(struct work_struct *work)
@@ -501,11 +590,14 @@ static ssize_t ce_calibration_show(struct device *dev,
 	count = scnprintf(buf, PAGE_SIZE,
 		"{\"abi\":1,\"backend\":\"am6b-rtl8211f-v1\","
 		"\"index\":%d,\"default_index\":%u,\"lease\":%s,\"applied\":%s,"
-		"\"error\":%d,\"generation\":%u}\n",
+		"\"error\":%d,\"generation\":%u,\"running\":%s,"
+		"\"reopen_pending\":%s}\n",
 		dwmac->calibration_index, dwmac->calibration_default_index,
 		dwmac->calibration_lease ? "true" : "false",
 		dwmac->calibration_applied ? "true" : "false",
-		dwmac->calibration_error, dwmac->calibration_generation);
+		dwmac->calibration_error, dwmac->calibration_generation,
+		netif_running(ndev) ? "true" : "false",
+		dwmac->calibration_reopen_pending ? "true" : "false");
 	rtnl_unlock();
 	return count;
 }
@@ -546,11 +638,12 @@ static ssize_t ce_calibration_store(struct device *dev,
 			ret = -EINVAL;
 			goto out;
 		}
-		ret = meson_calibration_switch(dwmac, index);
+		ret = meson_calibration_switch(dwmac, index, true);
 		if (!ret && profile)
 			dwmac->calibration_accepted = index;
 	} else if (sysfs_streq(buf, "accept")) {
-		if (!dwmac->calibration_lease || !dwmac->calibration_applied) {
+		if (!dwmac->calibration_lease || !dwmac->calibration_applied ||
+		    !netif_running(ndev)) {
 			ret = -EINVAL;
 			goto out;
 		}
@@ -568,17 +661,19 @@ static ssize_t ce_calibration_store(struct device *dev,
 			ret = -EBUSY;
 			goto out;
 		}
-		ret = meson_calibration_switch(dwmac, -1);
+		ret = meson_calibration_switch(dwmac, -1, false);
 		if (!ret)
 			dwmac->calibration_accepted = -1;
 	} else {
 		ret = -EINVAL;
 	}
-	if (!ret && dwmac->calibration_lease) {
+	/* Even a failed command gets a full lease window to restore or retry. */
+	if (dwmac->calibration_lease) {
 		dwmac->calibration_expires = jiffies + 10 * HZ;
 		mod_delayed_work(system_wq, &dwmac->calibration_timeout, 10 * HZ);
-	} else if (!dwmac->calibration_lease)
+	} else {
 		cancel_delayed_work(&dwmac->calibration_timeout);
+	}
 out:
 	rtnl_unlock();
 	return ret ? ret : count;
@@ -632,6 +727,7 @@ static void meson_calibration_register(struct meson_dwmac *dwmac,
 	dwmac->calibration_accepted = -1;
 	dwmac->calibration_supported = true;
 	INIT_DELAYED_WORK(&dwmac->calibration_timeout, meson_calibration_expire);
+	INIT_DELAYED_WORK(&dwmac->calibration_reopen, meson_calibration_retry);
 	priv->plat->calibration_init = meson_calibration_init;
 	if (device_create_file(&ndev->dev, &dev_attr_ce_calibration)) {
 		priv->plat->calibration_init = NULL;
@@ -926,6 +1022,10 @@ static int meson6_dwmac_resume(struct device *dev)
 	ret = stmmac_pltfr_resume(dev);
 	rtnl_lock();
 	dwmac->calibration_suspending = false;
+	/* stmmac_resume() reopens through calibration; do not stay down on failure. */
+	if (ret && dwmac->calibration_supported &&
+	    !(ndev->flags & IFF_UP))
+		ret = meson_calibration_reopen(dwmac);
 	rtnl_unlock();
 	return ret;
 }
@@ -1045,6 +1145,7 @@ static int meson6_dwmac_remove(struct platform_device *pdev)
 	if (dwmac->calibration_supported) {
 		device_remove_file(&ndev->dev, &dev_attr_ce_calibration);
 		cancel_delayed_work_sync(&dwmac->calibration_timeout);
+		cancel_delayed_work_sync(&dwmac->calibration_reopen);
 	}
 #endif
 	return stmmac_pltfr_remove(pdev);

@@ -1214,24 +1214,24 @@ static int alloc_dma_desc_resources(struct stmmac_priv *priv)
 {
 	int ret = -ENOMEM;
 
-	priv->rx_skbuff_dma = kmalloc_array(DMA_RX_SIZE, sizeof(dma_addr_t),
-					    GFP_KERNEL);
+	priv->rx_skbuff_dma = kcalloc(DMA_RX_SIZE, sizeof(dma_addr_t),
+				      GFP_KERNEL);
 	if (!priv->rx_skbuff_dma)
 		return -ENOMEM;
 
-	priv->rx_skbuff = kmalloc_array(DMA_RX_SIZE, sizeof(struct sk_buff *),
-					GFP_KERNEL);
+	priv->rx_skbuff = kcalloc(DMA_RX_SIZE, sizeof(struct sk_buff *),
+				  GFP_KERNEL);
 	if (!priv->rx_skbuff)
 		goto err_rx_skbuff;
 
-	priv->tx_skbuff_dma = kmalloc_array(DMA_TX_SIZE,
-					    sizeof(*priv->tx_skbuff_dma),
-					    GFP_KERNEL);
+	priv->tx_skbuff_dma = kcalloc(DMA_TX_SIZE,
+				      sizeof(*priv->tx_skbuff_dma),
+				      GFP_KERNEL);
 	if (!priv->tx_skbuff_dma)
 		goto err_tx_skbuff_dma;
 
-	priv->tx_skbuff = kmalloc_array(DMA_TX_SIZE, sizeof(struct sk_buff *),
-					GFP_KERNEL);
+	priv->tx_skbuff = kcalloc(DMA_TX_SIZE, sizeof(struct sk_buff *),
+				  GFP_KERNEL);
 	if (!priv->tx_skbuff)
 		goto err_tx_skbuff;
 
