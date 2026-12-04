@@ -2217,6 +2217,13 @@ static bool hdmitx_hdr_transport_ok(struct hdmitx_dev *hdev)
 		gen == atomic_read(&b->transport_gen);
 }
 
+/*
+ * The plugin worker runs its full modeset (fresh EDID, PHY, timing, AVI)
+ * before it publishes hpd_state, so hdmitx_same_mode_plugin stands in for
+ * HPD here as it does for the same-mode record.  Any HPD edge after the
+ * modeset's link snapshot still fails the link check, and hpd_state is
+ * re-checked live by hdmitx_hdr_transport_ok() before each use.
+ */
 static void hdmitx_hdr_commit(struct hdmitx_dev *hdev, int ret, int link)
 {
 	struct hdmitx_hdr_bypass *b = &hdev->hdr_bypass;
@@ -2231,7 +2238,8 @@ static void hdmitx_hdr_commit(struct hdmitx_dev *hdev, int ret, int link)
 	gen = atomic_read(&b->transport_gen);
 	if (ret >= 0 && link == atomic_read(&b->link_gen) &&
 	    b->initialized && !b->closing && !b->failed && !READ_ONCE(b->untrusted) &&
-	    hdev->ready && hdev->hpd_state && hdev->cur_VIC != HDMI_Unknown &&
+	    hdev->ready && (hdev->hpd_state || hdmitx_same_mode_plugin) &&
+	    hdev->cur_VIC != HDMI_Unknown &&
 	    p && v && hdev->cur_video_param &&
 	    hdev->cur_video_param->VIC == hdev->cur_VIC) {
 		b->applied_gen = gen;
@@ -7665,6 +7673,7 @@ static void hdmitx_hpd_plugin_handler(struct work_struct *work)
 		} else {
 			/* keep avmute & clear pkt; only a full modeset clears it */
 			hdmitx_same_mode.valid = false;
+			hdmitx_hdr_transport_changed(hdev);
 			hdmitx_set_drm_pkt(NULL);
 			hdmitx_set_vsif_pkt(0, 0, NULL, true);
 			hdmitx_set_hdr10plus_pkt(0, NULL);

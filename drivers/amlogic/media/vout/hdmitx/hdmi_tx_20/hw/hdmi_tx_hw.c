@@ -3418,9 +3418,24 @@ static void hdmitx_set_fake_vic(struct hdmitx_dev *hdev)
 #define pr_fmt(fmt) "hdmitx: " fmt
 
 /* Interrupt dumps only read registers, so they keep the HDR transport trusted. */
+/* The interrupt dump plus the names show_hdmi_config() passes: no
+ * command branch below handles those, so reading hdmi_config_info
+ * must not distrust the native HDR transport.
+ */
+static const char * const hdmitx_debug_read_only_cmds[] = {
+	"dumpintr", "vsif_info", "drm_info", "avi_info", "gcp_info",
+	"aud_info", "acr_info", "aud_sample", "aud_chls",
+};
+
 static bool hdmitx_debug_read_only(const char *cmd)
 {
-	return strncmp(cmd, "dumpintr", 8) == 0;
+	unsigned int i;
+
+	for (i = 0; i < sizeof(hdmitx_debug_read_only_cmds) /
+		    sizeof(hdmitx_debug_read_only_cmds[0]); i++)
+		if (strcmp(cmd, hdmitx_debug_read_only_cmds[i]) == 0)
+			return true;
+	return false;
 }
 
 static void hdmitx_debug(struct hdmitx_dev *hdev, const char *buf)

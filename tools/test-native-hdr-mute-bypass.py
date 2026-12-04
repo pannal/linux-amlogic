@@ -220,6 +220,7 @@ static void hdmitx_update_video_mute(struct hdmitx_dev *h,
 static void hdmitx_hdr_prearm_close(struct hdmitx_dev *hdev);
 """
 core += "static unsigned int hdr_native_last_entry;\nstatic bool hdr_bt2020_exit;\n"
+core += "static bool hdmitx_same_mode_plugin;\n"
 core += "static atomic_t hdmitx_same_mode_hw_gen;\n#define atomic_inc(p) ((void)atomic_inc_return(p))\n"
 core += "#define DEFINE_SPINLOCK(n) int n\n"
 core += between_trust(main)
@@ -696,6 +697,36 @@ static void test(unsigned int number) {
   /* Teardown while black releases the pre-arm. */
   prearm(); run(); hdmitx_close_hdr_work(&hdmitx_device);
   assert(prearm_muted == 0 && hdr_prearm_state == HDR_PREARM_IDLE); break;
+ case 54:
+ case 55:
+ case 56:
+ case 57:
+  /*
+   * HPD plugin worker: full modeset before hpd_state is published.  54
+   * commits and goes native once HPD is up; an HPD edge before the PHY op
+   * (55) or after the commit (56), or a modeset outside the plugin worker
+   * while unplugged (57), must still fall back to the legacy mute.
+   */
+  b->applied_valid = b->capabilities_valid = false;
+  hdmitx_device.hpd_state = 0;
+  if (number == 55) before_phy = cut_edge;
+  hdmitx_same_mode_plugin = number != 57;
+  modeset();
+  hdmitx_same_mode_plugin = false;
+  if (number == 56) cut_edge();
+  assert(b->applied_valid == (number == 54 || number == 56));
+  assert(!hdmitx_hdr_transport_ok(&hdmitx_device));
+  hdmitx_device.hpd_state = 1;
+  if (number == 54) {
+   assert(hdmitx_hdr_transport_ok(&hdmitx_device) &&
+          !hdmitx_hdr_transport_mismatch(&hdmitx_device));
+   hdmitx_set_drm_pkt(&sdr); expect_zero(); run();
+   assert(hdr_native_last_entry == 1U << 31 && !video_releases);
+  } else {
+   assert(!hdmitx_hdr_transport_ok(&hdmitx_device));
+   hdmitx_set_drm_pkt(&sdr); send_hdr(); assert(video_asserts == 1); run();
+  }
+  break;
  default: abort();
  }
 }
@@ -895,6 +926,18 @@ assert modeset_source.index("int link = atomic_read(&hdev->hdr_bypass.link_gen);
     modeset_source.index("link = hdmitx_hdr_pre_display_init(hdev, link);") < \
     modeset_source.index("ret = hdmitx_set_display(hdev, vic);") < \
     modeset_source.index("hdmitx_hdr_commit(hdev, ret, link);")
+# HPD plugin: the commit inside its modeset sees the plugin flag, HPD is
+# published only afterwards, and the early-boot TV-changed branch (AVMUTE kept,
+# packets cleared after the commit) invalidates that commit.
+plugin_source = helpers.function(main, "hdmitx_hpd_plugin_handler")
+plugin_modeset = ("\thdmitx_same_mode_plugin = true;\n\tset_disp_mode_auto_locked();\n"
+                  "\thdmitx_same_mode_plugin = false;\n")
+assert plugin_source.count(plugin_modeset) == 1
+assert plugin_source.index(plugin_modeset) < plugin_source.index("\thdev->hpd_state = 1;\n")
+tv_changed = plugin_source[plugin_source.index("if (!is_tv_changed()) {"):]
+tv_changed = tv_changed[tv_changed.index("} else {"):tv_changed.index("edidinfo_attach_to_vinfo")]
+assert "hdmitx_hdr_transport_changed(hdev);" in tv_changed
+assert main.count("hdmitx_same_mode_plugin = true;") == 1
 assert modeset_source.count("\tlink = ") == 1 and "hdmitx_pre_display_init();" not in modeset_source
 # Attr comparison ignores only trailing ' ', ',' and '\n'; no parser token
 # contains them, so trimming cannot change hdmi_parse_attr()'s selection.
@@ -912,7 +955,7 @@ UNTRUST = "\tif (!hdmitx_debug_read_only(tmpbuf))\n\t\thdmitx_hdr_debug_untruste
 
 
 def check_debug_classification(debug):
-    """The debug sysfs path distrusts every command except the interrupt dump."""
+    """The debug sysfs path distrusts every command except the read-only dumps."""
     assert debug.count("hdmitx_hdr_debug_untrusted(hdev);") == 1
     assert "hdmitx_hdr_transport_untrusted" not in debug
     assert debug.count(UNTRUST) == 1
@@ -924,19 +967,40 @@ def check_debug_classification(debug):
     for prefix in re.findall(r'strncmp\(tmpbuf, "([^"]+)", (\d+)\)',
                              debug[:debug.index('"dumpintr", 8')]):
         assert not "dumpintr".startswith(prefix[0][:int(prefix[1])]), prefix
+    # The hdmi_config_info names reach no command branch at all.
+    for name in READ_ONLY[1:]:
+        for prefix in re.findall(r'if \(strncmp\(tmpbuf, "([^"]+)", (\d+)\) == 0\)', debug):
+            assert not name.startswith(prefix[0][:int(prefix[1])]), (name, prefix)
+        for first in re.findall(r"tmpbuf\[0\] == '(.)'", debug):
+            assert name[0] != first or name == "vsif_info", (name, first)
+    assert "(strncmp(tmpbuf, \"vsif_info\", 9) != 0)" in debug
 
 
+READ_ONLY = ["dumpintr", "vsif_info", "drm_info", "avi_info", "gcp_info",
+             "aud_info", "acr_info", "aud_sample", "aud_chls"]
+read_only_array = hw[hw.index("static const char * const hdmitx_debug_read_only_cmds[]"):]
+read_only_array = read_only_array[:read_only_array.index("};") + 2]
+assert re.findall(r'"([^"]+)"', read_only_array) == READ_ONLY
+config_dump = main[main.index("static ssize_t show_hdmi_config(struct device *dev,"):]
+config_dump = config_dump[:config_dump.index("\n}\n") + 3]
+config_names = re.findall(r'strcpy\(buf, "([^"]+)"\);\n\thdmitx_device\.hwop\.debugfun', config_dump)
+assert config_names and set(config_names) <= set(READ_ONLY), config_names
+assert config_dump.count("hwop.debugfun(") == len(config_names)
 debug_function = helpers.function(hw, "hdmitx_debug")
 check_debug_classification(debug_function)
 assert main.count('hwop.debugfun(hdev, "dumpintr")') == 1
 dump_dump = helpers.function(hw, "hdmitx_dump_intr")
 assert "hdmitx_wr_reg" not in dump_dump and "hd_write_reg" not in dump_dump
-debug_program = PRELUDE + helpers.function(hw, "hdmitx_debug_read_only") + r"""
+debug_program = PRELUDE + read_only_array + "\n" + helpers.function(hw, "hdmitx_debug_read_only") + r"""
 int main(int argc, char **argv) {
  (void)argc; (void)argv;
- assert(hdmitx_debug_read_only("dumpintr"));
+ static const char *read_only[] = {"dumpintr", "vsif_info", "drm_info", "avi_info",
+  "gcp_info", "aud_info", "acr_info", "aud_sample", "aud_chls"};
+ for (unsigned int i = 0; i < sizeof(read_only) / sizeof(*read_only); ++i)
+  assert(hdmitx_debug_read_only(read_only[i]));
  static const char *mutating[] = {"", "dump", "dumpint", "testhpll16", "bist",
-  "testedid", "stop_vsif", "hdcp_mode1", "avmute_frame5", "hpd_lock1", "ss"};
+  "testedid", "stop_vsif", "hdcp_mode1", "avmute_frame5", "hpd_lock1", "ss",
+  "avi", "vsif", "avi_info1", "vic16", "wh10", "rh10", "dumpintrx"};
  for (unsigned int i = 0; i < sizeof(mutating) / sizeof(*mutating); ++i)
   assert(!hdmitx_debug_read_only(mutating[i]));
  return 0;
@@ -944,8 +1008,8 @@ int main(int argc, char **argv) {
 """
 with tempfile.TemporaryDirectory(prefix="hdr-native-bypass-") as directory:
     directory = Path(directory)
-    compile_run(core, range(54), directory, "lifetime")
-    print("PASS: 54 actual DRM/worker lifetime, ownership, transport, modeset, attr, callback and pre-arm cases")
+    compile_run(core, range(58), directory, "lifetime")
+    print("PASS: 58 actual DRM/worker lifetime, ownership, transport, modeset, attr, callback and pre-arm cases")
     compile_run(producer, range(18), directory, "producer")
     print("PASS: actual producer/adapter accepts only plain HDR10 across 18 cases (incl. BT.2020 SDR)")
     guard = module[module.index("#if defined(CONFIG_AMLOGIC_HDMITX) &&"):
@@ -973,7 +1037,7 @@ with tempfile.TemporaryDirectory(prefix="hdr-native-bypass-") as directory:
         compile_run(program, [0], directory, name)
     print("PASS: actual header selects native or link-free legacy fallback in six configs")
     compile_run(debug_program, [0], directory, "debug-read-only")
-    print("PASS: internal interrupt dump keeps native HDR transport trusted; other debug commands distrust")
+    print("PASS: interrupt dump and hdmi_config_info reads keep native HDR transport trusted; other debug commands distrust")
     if args.negative_controls:
         no_replay = core.replace(
             "if (!hdmitx_queue_hdr(hdev, false))",
@@ -1014,6 +1078,15 @@ with tempfile.TemporaryDirectory(prefix="hdr-native-bypass-") as directory:
                                  "\tif (before != INT_MAX &&"),
                     [40], directory, "adopt-prior-hpd", True)
         print("PASS: v5 self-PHY-edge and HPD-hiding modeset link controls fail")
+        plugin_hpd = "(hdev->hpd_state || hdmitx_same_mode_plugin)"
+        assert core.count(plugin_hpd) == 1
+        # Pre-fix: the plugin modeset's commit was refused for HPD not yet published.
+        compile_run(core.replace(plugin_hpd, "hdev->hpd_state"), [54], directory,
+                    "plugin-commit-refused", True)
+        # Dropping the HPD condition would commit a modeset made while unplugged.
+        compile_run(core.replace(plugin_hpd, "true"), [57], directory,
+                    "commit-without-hpd", True)
+        print("PASS: plugin-commit-refused and commit-without-hpd controls fail")
         same = "\treturn la == lb && !memcmp(a, b, la);\n"
         assert core.count(same) == 1
         # v7: raw 16-byte memcmp rejected benign store_attr rewrites.
@@ -1063,11 +1136,12 @@ with tempfile.TemporaryDirectory(prefix="hdr-native-bypass-") as directory:
         else:
             raise AssertionError("v4 unconditional debug distrust survived")
         all_debug = debug_program.replace(
-            'return strncmp(cmd, "dumpintr", 8) == 0;', "return false;")
+            "\t\t\treturn true;\n", "\t\t\treturn false;\n")
         assert all_debug != debug_program
         compile_run(all_debug, [0], directory, "debug-all-mutating", True)
         widened = debug_program.replace(
-            'return strncmp(cmd, "dumpintr", 8) == 0;', 'return strncmp(cmd, "dump", 4) == 0;')
+            "strcmp(cmd, hdmitx_debug_read_only_cmds[i]) == 0",
+            "strncmp(cmd, hdmitx_debug_read_only_cmds[i], 3) == 0")
         assert widened != debug_program
         compile_run(widened, [0], directory, "debug-widened", True)
         print("PASS: v4 boot-time distrust, all-mutating and widened read-only debug controls fail")
