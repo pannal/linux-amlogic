@@ -142,6 +142,10 @@ struct stmmac_priv {
 	struct dentry *dbgfs_rings_status;
 	struct dentry *dbgfs_dma_cap;
 #endif
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	/* False after a failed quiet reopen left the interface up but stopped. */
+	bool calibration_open;
+#endif
 };
 
 int stmmac_mdio_unregister(struct net_device *ndev);
