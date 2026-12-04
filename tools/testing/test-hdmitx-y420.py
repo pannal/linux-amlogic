@@ -124,6 +124,35 @@ int main(void)
 	rx->native_Mode = BIT(4);
 	check(&d, only, y420, b12, base, y422, b12);
 	assert(!strcmp(d.fmt_attr, ",422,12bit"));
+	/* An explicit colour written with an Auto mode's 420 suffix still active
+	 * gets what it would at the base timing.
+	 */
+	rx->VIC[2] = only; rx->VIC_count = 3;
+	strcpy(d.fmt_attr, "444,12bit,");
+	check(&d, base, COLORSPACE_YUV444, b12, base, y422, b12);
+	check(&d, only, y420, b12, base, y422, b12);
+	strcpy(d.fmt_attr, "444,8bit,");
+	check(&d, only, y420, b8, base, COLORSPACE_YUV444, b8);
+	strcpy(d.fmt_attr, "444,");
+	check(&d, only, y420, b8, base, COLORSPACE_YUV444, b8);
+	strcpy(d.fmt_attr, "rgb,12bit,");
+	check(&d, only, y420, b12, base, COLORSPACE_RGB444, b8);
+	/* The kernel 4:2:2 flag still wins. */
+	xbmc_aml_linux_force_422 = 1;
+	check(&d, only, y420, b8, base, y422, b12);
+	xbmc_aml_linux_force_422 = 0;
+	/* Auto and explicit 4:2:0 keep the suffix. */
+	strcpy(d.fmt_attr, ",12bit");
+	check(&d, only, y420, b12, only, y420, b12);
+	strcpy(d.fmt_attr, "420,12bit,");
+	check(&d, only, y420, b12, only, y420, b12);
+	/* So does a receiver that cannot carry the timing in another colour. */
+	strcpy(d.fmt_attr, "444,12bit,");
+	rx->Max_TMDS_Clock2 = 60;
+	check(&d, only, y420, b12, only, y420, b8);
+	rx->Max_TMDS_Clock2 = 120;
+	rx->VIC[1] = only; rx->VIC_count = 2;
+	check(&d, only, y420, b12, only, y420, b12);
 	/* A duplicate converted in the first position must not hide the next VIC. */
 	assert(!Edid_ParsingY420VDBBlock(&mixed, multi));
 	assert(mixed.VIC_count == 2 && mixed.VIC[1] == only);

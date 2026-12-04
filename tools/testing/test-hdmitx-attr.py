@@ -6,6 +6,7 @@ No kernel build, DV transport emulation or hardware verification is performed.
 from pathlib import Path
 import argparse
 import os
+import re
 import subprocess
 import tempfile
 
@@ -27,6 +28,9 @@ tables = common[common.index('static struct parse_cd parse_cd_[]'):
                 common.index('const char *hdmi_get_str_cd')]
 production = function(strings, 'bool sysfs_streq(') + tables
 production += function(common, 'static void hdmi_parse_attr(')
+budget = re.search(r'#define HDMITX_MAX_TMDS_KHZ[^\n]*\n', main).group(0)
+budget += function(main, 'static unsigned int hdmitx_tmds_khz(')
+budget += function(main, 'static unsigned int hdmitx_max_tmds_khz(')
 store = function(main, 'ssize_t store_attr(')
 preamble = r'''
 #include <assert.h>
@@ -35,19 +39,20 @@ preamble = r'''
 #include <string.h>
 #include <sys/types.h>
 enum hdmi_color_space { COLORSPACE_RGB444, COLORSPACE_YUV422, COLORSPACE_YUV444, COLORSPACE_YUV420 };
-enum { COLORDEPTH_24B=4, COLORDEPTH_30B, COLORDEPTH_36B, COLORDEPTH_48B };
+enum hdmi_color_depth { COLORDEPTH_24B=4, COLORDEPTH_30B, COLORDEPTH_36B, COLORDEPTH_48B };
 enum { COLORRANGE_LIM, COLORRANGE_FUL };
 struct parse_cd { int cd; const char *name; };
 struct parse_cs { int cs; const char *name; };
 struct parse_cr { int cr; const char *name; };
-struct hdmi_format_para { int cs, cd, cr; };
+struct hdmi_format_para { int cs, cd, cr; unsigned int tmds_clk; };
 struct device { int unused; };
 struct device_attribute { int unused; };
 static struct hdmi_format_para para;
 #define BIT(n) (1U << (n))
 enum { HDMI_Unknown = 0, HDMITX_VIC420_OFFSET = 0x100, HDMITX_VIC420_FAKE_OFFSET = 0x200 };
 struct hdmitx_dev { char fmt_attr[16]; struct hdmi_format_para *para;
-    int ready, edid_parsing, cur_VIC; struct { unsigned native_Mode; } rxcap; };
+    int ready, edid_parsing, cur_VIC; struct rx_cap { unsigned native_Mode;
+    unsigned char Max_TMDS_Clock1; unsigned Max_TMDS_Clock2; } rxcap; };
 static bool hdmitx_native_dv_tunnel(const struct hdmitx_dev *dev) { return false; }
 static struct hdmitx_dev hdmitx_device = { .para=&para };
 static int setclk_mutex, lock_depth, modesets, checks, failures;
@@ -73,6 +78,14 @@ cases = r'''
 static void write_attr(const char *value) {
     CHECK(store_attr(NULL, NULL, value, strlen(value)) == (ssize_t)strlen(value));
     CHECK(lock_depth == 0);
+}
+/* HDMI 2.0 TMDS character rate: 4:2:2 uses 24-bit pixels, 4:2:0 halves. */
+static unsigned link_khz(unsigned khz, int cs, int cd) {
+    unsigned bits = cd == COLORDEPTH_30B ? 30 : cd == COLORDEPTH_36B ? 36 :
+                    cd == COLORDEPTH_48B ? 48 : 24;
+    if (cs == COLORSPACE_YUV422)
+        return khz;
+    return khz * bits / (cs == COLORSPACE_YUV420 ? 48 : 24);
 }
 int main(void) {
     const char *formats[] = {"rgb", "422", "444", "420"};
@@ -150,6 +163,51 @@ int main(void) {
     hdmitx_device.rxcap.native_Mode = BIT(4);
     write_attr(",422,12bit");
     CHECK(para.cs == COLORSPACE_YUV422);
+    /* Nor may it preview a colour that the active timing cannot carry at
+     * the active depth: 600 MHz TX, or a lower receiver limit (x5 MHz). */
+    {
+        const unsigned clocks[] = {594000, 297000, 148500};
+        const int actives[] = {COLORSPACE_YUV422, COLORSPACE_YUV444, COLORSPACE_RGB444};
+        const struct { unsigned char c1; unsigned c2; int edid; } sinks[] = {
+            {68, 120, 1}, {68, 90, 1}, {68, 0, 1}, {60, 0, 1}, {0, 0, 1}, {68, 0, 0}};
+        const char *chroma[] = {"", "rgb", "422", "444", "420"};
+        const int requests[] = {COLORSPACE_YUV422, COLORSPACE_RGB444, COLORSPACE_YUV422,
+                                COLORSPACE_YUV444, COLORSPACE_YUV420};
+        int k, s, a, d, r, x, kept = 0, previewed = 0;
+
+        for (k = 0; k < 3; k++) for (s = 0; s < 6; s++) for (a = 0; a < 3; a++)
+        for (d = 0; d < 3; d++) for (r = 0; r < 5; r++) for (x = 0; x < 5; x++) {
+            unsigned rx = (sinks[s].c2 ? sinks[s].c2 : sinks[s].c1) * 5000;
+            unsigned limit = sinks[s].edid && rx && rx < 600000 ? rx : 600000;
+            int depth_now = COLORDEPTH_24B + d, want;
+
+            hdmitx_device.ready = 1;
+            hdmitx_device.edid_parsing = sinks[s].edid;
+            hdmitx_device.cur_VIC = 97;
+            hdmitx_device.rxcap.native_Mode = BIT(4) | BIT(5);
+            hdmitx_device.rxcap.Max_TMDS_Clock1 = sinks[s].c1;
+            hdmitx_device.rxcap.Max_TMDS_Clock2 = sinks[s].c2;
+            para.tmds_clk = clocks[k];
+            para.cs = actives[a];
+            para.cd = depth_now;
+            snprintf(value, sizeof(value), ",%s,%s", chroma[r], x ? depths[x - 1] : "");
+            want = link_khz(clocks[k], requests[r], depth_now) > limit ? actives[a] : requests[r];
+            modesets = 0;
+            write_attr(value);
+            CHECK(para.cs == want && para.cd == depth_now && modesets == 0);
+            CHECK(!strcmp(hdmitx_device.fmt_attr, value));
+            kept += want != requests[r];
+            previewed += want == requests[r];
+        }
+        CHECK(kept > 0 && previewed > 0);
+        /* Before a modeset there is no active timing to protect. */
+        hdmitx_device.ready = 0;
+        para.cs = COLORSPACE_YUV422;
+        para.cd = COLORDEPTH_36B;
+        para.tmds_clk = 594000;
+        write_attr(",444,12bit");
+        CHECK(para.cs == COLORSPACE_YUV444);
+    }
     printf("%d attribute checks, %d failures\n", checks, failures);
     return failures != 0;
 }
@@ -157,7 +215,7 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix='hdmitx-attr-') as tmp:
     src = Path(tmp) / 'test.c'
     binary = Path(tmp) / 'test'
-    src.write_text(preamble + production + modeset + store + cases)
+    src.write_text(preamble + production + budget + modeset + store + cases)
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu99', '-Wall', '-Wextra',
                     '-Wno-unused-parameter', '-Wno-sign-compare',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
