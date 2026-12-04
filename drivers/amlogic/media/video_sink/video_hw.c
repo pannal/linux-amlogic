@@ -765,6 +765,100 @@ static void set_vd1_vd2_unmux(void)
 	VSYNC_WR_MPEG_REG(VPP_INPUT_CTRL, 0x440);
 }
 
+/*
+ * chroma_sample_loc_type (H.264/H.265 VUI, 0..5) of the stream being
+ * played. The hardware decoders do not report it, so the player writes
+ * it when it opens a stream, and -1 when it does not know it.
+ */
+static int xbmc_chroma_loc_type = -1;
+module_param(xbmc_chroma_loc_type, int, 0664);
+MODULE_PARM_DESC(xbmc_chroma_loc_type,
+		 "\n chroma_sample_loc_type of the stream, -1 if unknown\n");
+
+/*
+ * Vertical chroma positions for the Dolby Vision EL on VD2, chosen with the
+ * VD1 (BL) frame: for an EL of the BL's size and for one of half its height.
+ */
+static u32 vd1_chroma_vsiting =
+	VFORMATTER_RPTLINE0_EN | (0xc << VFORMATTER_INIPHASE_BIT);
+static u32 vd1_half_el_vsiting =
+	VFORMATTER_RPTLINE0_EN | (0xc << VFORMATTER_INIPHASE_BIT);
+static u32 vd1_frame_height;
+
+/*
+ * Vertical position of progressive 4:2:0 chroma for the chroma formatters
+ * (AFBC and MIF, same fields). They step half a chroma line per output
+ * line; the initial phase (in 1/16 of a chroma line) and the line 0 repeat
+ * place the chroma lines between the luma lines (measured on G12B, VD1
+ * AFBC and MIF, via VDIN):
+ *   centre, chroma_sample_loc_type 0 and 1: line 0 repeat, phase 0xc
+ *   top,    chroma_sample_loc_type 2 and 3: no repeat, phase 0
+ *   bottom, chroma_sample_loc_type 4 and 5: line 0 repeat, phase 0x8
+ * An unknown type keeps the centre position.
+ */
+static u32 chroma_vsiting(int loc)
+{
+	if (loc == 2 || loc == 3)
+		return 0 << VFORMATTER_INIPHASE_BIT;
+	if (loc == 4 || loc == 5)
+		return VFORMATTER_RPTLINE0_EN |
+			(0x8 << VFORMATTER_INIPHASE_BIT);
+	return VFORMATTER_RPTLINE0_EN | (0xc << VFORMATTER_INIPHASE_BIT);
+}
+
+/*
+ * The same for a Dolby Vision EL of half the BL's height. The composer
+ * upsamples it 2:1 with the luma and the chroma lines centred alike (ETSI
+ * GS CCM 001 annex B), and the upsampled chroma sits where the BL's does,
+ * so in EL lines the EL chroma lies 1/4 (top), 1/2 (centre) or 3/4
+ * (bottom) of a line below a luma line (measured on G12B, and on the ELs
+ * of UHD Blu-ray titles):
+ *   centre: line 0 repeat, phase 0xc
+ *   top:    line 0 repeat, phase 0xe
+ *   bottom: line 0 repeat, phase 0xa
+ */
+static u32 half_el_chroma_vsiting(int loc)
+{
+	if (loc == 2 || loc == 3)
+		return VFORMATTER_RPTLINE0_EN |
+			(0xe << VFORMATTER_INIPHASE_BIT);
+	if (loc == 4 || loc == 5)
+		return VFORMATTER_RPTLINE0_EN |
+			(0xa << VFORMATTER_INIPHASE_BIT);
+	return VFORMATTER_RPTLINE0_EN | (0xc << VFORMATTER_INIPHASE_BIT);
+}
+
+/* EL frame on VD2: its position from the one chosen with the BL frame */
+static u32 el_chroma_vsiting(struct vframe_s *vf)
+{
+	u32 h = (vf->type & VIDTYPE_COMPRESS) ? vf->compHeight : vf->height;
+
+	return h < vd1_frame_height ?
+		vd1_half_el_vsiting : vd1_chroma_vsiting;
+}
+
+/*
+ * Horizontal position of 4:2:0 chroma for the chroma formatters (AFBC and
+ * MIF, same fields) when they interpolate. They step half a chroma sample
+ * per pixel; the initial phase (in 1/16 of a sample) and the pixel 0 repeat
+ * place the samples (measured on G12B, VD1 AFBC and MIF, via VDIN):
+ *   left,   chroma_sample_loc_type 0, 2 and 4: phase 0, the even pixels
+ *           take the samples and the odd ones the average of two
+ *   centre, chroma_sample_loc_type 1, 3 and 5: pixel 0 repeat, phase 0xc,
+ *           each pixel 3/4 of the nearest sample and 1/4 of the next
+ * An unknown type keeps the left position. A MIF frame cropped at an odd
+ * pixel starts half a sample on: phase 0x8 (left) or 0x4 (centre).
+ */
+static u32 chroma_hsiting(int loc, bool odd_crop)
+{
+	bool centre = loc == 1 || loc == 3 || loc == 5;
+
+	if (odd_crop)
+		return (centre ? 0x4 : 0x8) << HFORMATTER_PHASE_BIT;
+	return centre ?
+		HFORMATTER_RRT_PIXEL0 | (0xc << HFORMATTER_PHASE_BIT) : 0;
+}
+
 static void vd1_set_dcu(
 	struct video_layer_s *layer,
 	struct vpp_frame_par_s *frame_par,
@@ -772,7 +866,9 @@ static void vd1_set_dcu(
 {
 	u32 r;
 	u32 vphase, vini_phase, vformatter, vrepeat, hphase = 0;
-	u32 hformatter;
+	u32 hformatter, vsiting;
+	int loc;
+	bool sited;
 	u32 pat, loop;
 	static const u32 vpat[MAX_VSKIP_COUNT + 1] = {
 		0, 0x8, 0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf};
@@ -793,6 +889,18 @@ static void vd1_set_dcu(
 	type = vf->type;
 	if ((type & VIDTYPE_MVC) || is_enable_3d_to_2d())
 		is_mvc = true;
+	loc = READ_ONCE(xbmc_chroma_loc_type);
+	vsiting = chroma_vsiting(loc);
+	vd1_chroma_vsiting = vsiting;
+	vd1_half_el_vsiting = half_el_chroma_vsiting(loc);
+	vd1_frame_height = (vf->type & VIDTYPE_COMPRESS) ?
+		vf->compHeight : vf->height;
+	/*
+	 * The signalled position applies to progressive 4:2:0 frames only:
+	 * interlaced, MVC and 4:2:2/4:4:4 frames keep the old formatter values.
+	 */
+	sited = !(type & VIDTYPE_TYPEMASK) && !is_mvc && !is_dovi_tv_on() &&
+		!(type & (VIDTYPE_VIU_422 | VIDTYPE_VIU_444 | VIDTYPE_RGB_444));
 
 	pr_debug("%s for vd%d %p, type:0x%x, flag:%x\n",
 		 __func__, layer->layer_id, vf, type, vf->flag);
@@ -883,6 +991,8 @@ static void vd1_set_dcu(
 		if (is_dovi_tv_on())
 			r |= VFORMATTER_ALWAYS_RPT |
 				(0x0 << VFORMATTER_INIPHASE_BIT);
+		else if (sited)
+			r |= vsiting;
 		else
 			r |= VFORMATTER_RPTLINE0_EN |
 				(0xc << VFORMATTER_INIPHASE_BIT);
@@ -1119,6 +1229,11 @@ static void vd1_set_dcu(
 				(type & VIDTYPE_VIU_422))
 				hphase = 0x8 << HFORMATTER_PHASE_BIT;
 		}
+		/* 4:2:0: horizontal siting as signalled, DV repeats */
+		if (sited && (type & (VIDTYPE_VIU_NV21 | VIDTYPE_VIU_NV12)) &&
+		    !is_dolby_vision_on())
+			hphase = chroma_hsiting(loc,
+						is_crop_left_odd(frame_par));
 		if ((frame_par->hscale_skip_count) &&
 		    (type & VIDTYPE_VIU_422))
 			hformatter =
@@ -1161,6 +1276,10 @@ static void vd1_set_dcu(
 			else
 				vini_phase =
 					(0xa << VFORMATTER_INIPHASE_BIT);
+		} else if (sited) {
+			/* progressive 4:2:0 (H.264, HEVC double write) */
+			vrepeat = 0;
+			vini_phase = vsiting;
 		}
 		vformatter |= (vphase | vini_phase | vrepeat);
 
@@ -1382,8 +1501,7 @@ static void vd2_set_dcu(
 				(0x0 << VFORMATTER_INIPHASE_BIT);
 		else if (is_dolby_vision_on()) /* stb case */
 			r |= HFORMATTER_REPEAT |
-				VFORMATTER_RPTLINE0_EN |
-				(0xc << VFORMATTER_INIPHASE_BIT);
+				el_chroma_vsiting(vf);
 		else
 			r |= HFORMATTER_RRT_PIXEL0 |
 				VFORMATTER_RPTLINE0_EN |
@@ -1599,6 +1717,11 @@ static void vd2_set_dcu(
 			else
 				vini_phase =
 					(0xa << VFORMATTER_INIPHASE_BIT);
+		} else if (is_dolby_vision_on() &&
+			   !(type & VIDTYPE_VIU_422)) {
+			/* EL, positioned with the BL */
+			vrepeat = 0;
+			vini_phase = el_chroma_vsiting(vf);
 		}
 		vformatter |= (vphase | vini_phase | vrepeat);
 
