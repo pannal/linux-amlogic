@@ -455,19 +455,35 @@ report:
 	return dwmac->calibration_index < 0 ? 0 : ret;
 }
 
+/* Caller holds RTNL. True while resume has left the interface up but stopped. */
+static bool meson_calibration_stopped(struct meson_dwmac *dwmac)
+{
+	struct net_device *ndev = dwmac->calibration_dev;
+	struct stmmac_priv *priv = netdev_priv(ndev);
+
+	return netif_running(ndev) && !priv->calibration_open;
+}
+
+static void meson_calibration_reopen_done(struct meson_dwmac *dwmac)
+{
+	dwmac->calibration_reopen_pending = false;
+	dwmac->calibration_reopen_attempts = 0;
+	cancel_delayed_work(&dwmac->calibration_reopen);
+}
+
 /* Caller holds RTNL. Quietly reopens an interface that resume left up but
- * stopped, retrying briefly and then from delayed work so a transient DMA
- * allocation failure does not leave onboard Ethernet down until reboot.
- * If the interface was taken down meanwhile, the next dev_open() applies.
+ * stopped, retrying briefly, then every 5 s and finally every minute from
+ * delayed work, so a transient DMA allocation failure does not leave onboard
+ * Ethernet down until reboot. If the interface was taken down meanwhile,
+ * the next dev_open() applies.
  */
 static int meson_calibration_reopen(struct meson_dwmac *dwmac)
 {
 	struct net_device *ndev = dwmac->calibration_dev;
-	struct stmmac_priv *priv = netdev_priv(ndev);
 	int attempt, ret = 0;
 
 	for (attempt = 0; attempt < CALIBRATION_REOPEN_TRIES; attempt++) {
-		if (!netif_running(ndev) || priv->calibration_open)
+		if (!meson_calibration_stopped(dwmac))
 			break;
 		if (attempt)
 			msleep(300);
@@ -476,9 +492,7 @@ static int meson_calibration_reopen(struct meson_dwmac *dwmac)
 			break;
 	}
 	if (!ret) {
-		dwmac->calibration_reopen_pending = false;
-		dwmac->calibration_reopen_attempts = 0;
-		cancel_delayed_work(&dwmac->calibration_reopen);
+		meson_calibration_reopen_done(dwmac);
 		return 0;
 	}
 	dwmac->calibration_applied = false;
@@ -489,9 +503,13 @@ static int meson_calibration_reopen(struct meson_dwmac *dwmac)
 	if (dwmac->calibration_reopen_attempts < CALIBRATION_REOPEN_RETRIES) {
 		dwmac->calibration_reopen_attempts++;
 		mod_delayed_work(system_wq, &dwmac->calibration_reopen, 5 * HZ);
-	} else {
-		dev_err(dwmac->dev, "Ethernet calibration could not reopen interface: %d\n", ret);
+		return ret;
 	}
+	if (dwmac->calibration_reopen_attempts == CALIBRATION_REOPEN_RETRIES) {
+		dwmac->calibration_reopen_attempts++;
+		dev_err(dwmac->dev, "Ethernet calibration could not reopen interface: %d, retrying every minute\n", ret);
+	}
+	mod_delayed_work(system_wq, &dwmac->calibration_reopen, 60 * HZ);
 	return ret;
 }
 
@@ -507,8 +525,12 @@ static int meson_calibration_switch(struct meson_dwmac *dwmac, int index,
 	int ret;
 
 	if (dwmac->calibration_reopen_pending) {
-		dwmac->calibration_index = index;
-		return meson_calibration_reopen(dwmac);
+		if (meson_calibration_stopped(dwmac)) {
+			dwmac->calibration_index = index;
+			return meson_calibration_reopen(dwmac);
+		}
+		/* Reopened or closed meanwhile; switch normally below. */
+		meson_calibration_reopen_done(dwmac);
 	}
 	if (!netif_running(ndev) || !phy) {
 		/* stmmac_open() applies and checks the timing on the next open. */
@@ -548,6 +570,10 @@ static void meson_calibration_retry(struct work_struct *work)
 		goto unlock;
 	if (dwmac->calibration_suspending) {
 		mod_delayed_work(system_wq, &dwmac->calibration_reopen, 5 * HZ);
+		goto unlock;
+	}
+	if (!meson_calibration_stopped(dwmac)) {
+		meson_calibration_reopen_done(dwmac);
 		goto unlock;
 	}
 	if (!dwmac->calibration_lease)
@@ -601,7 +627,8 @@ static ssize_t ce_calibration_show(struct device *dev,
 		dwmac->calibration_applied ? "true" : "false",
 		dwmac->calibration_error, dwmac->calibration_generation,
 		netif_running(ndev) && priv->calibration_open ? "true" : "false",
-		dwmac->calibration_reopen_pending ? "true" : "false");
+		dwmac->calibration_reopen_pending &&
+		meson_calibration_stopped(dwmac) ? "true" : "false");
 	rtnl_unlock();
 	return count;
 }
