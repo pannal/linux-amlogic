@@ -455,19 +455,23 @@ report:
 	return dwmac->calibration_index < 0 ? 0 : ret;
 }
 
-/* Caller holds RTNL. Reopens an interface that resume could not bring back,
- * retrying briefly and then from delayed work so a transient DMA allocation
- * failure does not leave onboard Ethernet down until reboot.
+/* Caller holds RTNL. Quietly reopens an interface that resume left up but
+ * stopped, retrying briefly and then from delayed work so a transient DMA
+ * allocation failure does not leave onboard Ethernet down until reboot.
+ * If the interface was taken down meanwhile, the next dev_open() applies.
  */
 static int meson_calibration_reopen(struct meson_dwmac *dwmac)
 {
 	struct net_device *ndev = dwmac->calibration_dev;
+	struct stmmac_priv *priv = netdev_priv(ndev);
 	int attempt, ret = 0;
 
 	for (attempt = 0; attempt < CALIBRATION_REOPEN_TRIES; attempt++) {
+		if (!netif_running(ndev) || priv->calibration_open)
+			break;
 		if (attempt)
 			msleep(300);
-		ret = dev_open(ndev);
+		ret = ndev->netdev_ops->ndo_open(ndev);
 		if (!ret)
 			break;
 	}
@@ -596,7 +600,7 @@ static ssize_t ce_calibration_show(struct device *dev,
 		dwmac->calibration_lease ? "true" : "false",
 		dwmac->calibration_applied ? "true" : "false",
 		dwmac->calibration_error, dwmac->calibration_generation,
-		netif_running(ndev) ? "true" : "false",
+		netif_running(ndev) && priv->calibration_open ? "true" : "false",
 		dwmac->calibration_reopen_pending ? "true" : "false");
 	rtnl_unlock();
 	return count;
@@ -1022,9 +1026,9 @@ static int meson6_dwmac_resume(struct device *dev)
 	ret = stmmac_pltfr_resume(dev);
 	rtnl_lock();
 	dwmac->calibration_suspending = false;
-	/* stmmac_resume() reopens through calibration; do not stay down on failure. */
-	if (ret && dwmac->calibration_supported &&
-	    !(ndev->flags & IFF_UP))
+	/* stmmac_resume() reopens through calibration; do not stay stopped on failure. */
+	if (dwmac->calibration_supported && netif_running(ndev) &&
+	    !priv->calibration_open)
 		ret = meson_calibration_reopen(dwmac);
 	rtnl_unlock();
 	return ret;

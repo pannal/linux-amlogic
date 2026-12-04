@@ -1963,6 +1963,9 @@ static int stmmac_open(struct net_device *dev)
 #ifdef TX_MONITOR
 	queue_delayed_work(moniter_tx_wq, &moniter_tx_worker, HZ);
 #endif
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	priv->calibration_open = true;
+#endif
 	return 0;
 
 lpiirq_error:
@@ -1976,6 +1979,10 @@ init_error:
 dma_desc_error:
 	if (priv->phydev)
 		phy_disconnect(priv->phydev);
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	if (priv->plat->calibration_init)
+		priv->phydev = NULL;
+#endif
 
 	return ret;
 }
@@ -1990,6 +1997,12 @@ static int stmmac_release(struct net_device *dev)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
 
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	/* A failed quiet reopen already released everything; don't tear down twice. */
+	if (priv->plat->calibration_init && !priv->calibration_open)
+		return 0;
+	priv->calibration_open = false;
+#endif
 	/* Stop and disconnect the PHY */
 	if (priv->phydev) {
 		phy_stop(priv->phydev);
@@ -3702,6 +3715,10 @@ int stmmac_suspend(struct device *dev)
 
 	if (!ndev || !netif_running(ndev))
 		return 0;
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	if (priv->plat->calibration_init && !priv->calibration_open)
+		return 0;
+#endif
 
 	if (priv->phydev)
 		phy_stop(priv->phydev);
@@ -3767,6 +3784,11 @@ int stmmac_resume(struct device *dev)
 
 	if (!netif_running(ndev))
 		return 0;
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	/* Nothing was suspended; the platform resume retries the reopen. */
+	if (priv->plat->calibration_init && !priv->calibration_open)
+		return 0;
+#endif
 
 	/* Power Down bit, into the PM register, is cleared
 	 * automatically as soon as a magic packet or a Wake-up frame
@@ -3834,9 +3856,12 @@ int stmmac_resume(struct device *dev)
 	if (priv->plat->calibration_init) {
 		int ret;
 
+		/* Reopen quietly like the vendor path, but under RTNL so a timing
+		 * command cannot interleave; the interface stays administratively up.
+		 */
 		rtnl_lock();
-		dev_close(ndev);
-		ret = dev_open(ndev);
+		stmmac_release(ndev);
+		ret = stmmac_open(ndev);
 		rtnl_unlock();
 		return ret;
 	}
