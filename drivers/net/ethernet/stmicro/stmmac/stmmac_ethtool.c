@@ -391,6 +391,9 @@ static int stmmac_ethtool_setsettings(struct net_device *dev,
 		return 0;
 	}
 
+	/* A failed quiet reopen can leave the interface up with no PHY. */
+	if (!phy)
+		return -ENODEV;
 	spin_lock(&priv->lock);
 	rc = phy_ethtool_sset(phy, cmd);
 	spin_unlock(&priv->lock);
@@ -413,8 +416,17 @@ static void stmmac_ethtool_setmsglevel(struct net_device *dev, u32 level)
 
 static int stmmac_check_if_running(struct net_device *dev)
 {
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	struct stmmac_priv *priv = netdev_priv(dev);
+#endif
+
 	if (!netif_running(dev))
 		return -EBUSY;
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	/* A failed calibration reopen leaves the interface up without a PHY. */
+	if (priv->plat->calibration_init && !priv->calibration_open)
+		return -EBUSY;
+#endif
 	return 0;
 }
 
@@ -471,12 +483,13 @@ stmmac_get_pauseparam(struct net_device *netdev,
 		if (!adv_lp.pause)
 			return;
 	} else {
-		if (!(priv->phydev->supported & SUPPORTED_Pause) ||
+		if (!priv->phydev ||
+		    !(priv->phydev->supported & SUPPORTED_Pause) ||
 		    !(priv->phydev->supported & SUPPORTED_Asym_Pause))
 			return;
 	}
 
-	pause->autoneg = priv->phydev->autoneg;
+	pause->autoneg = priv->phydev ? priv->phydev->autoneg : 1;
 
 	if (priv->flow_ctrl & FLOW_RX)
 		pause->rx_pause = 1;
@@ -493,6 +506,8 @@ stmmac_set_pauseparam(struct net_device *netdev,
 	struct phy_device *phy = priv->phydev;
 	int new_pause = FLOW_OFF;
 
+	if (!phy)
+		return -ENODEV;
 	if (priv->hw->pcs && priv->hw->mac->pcs_get_adv_lp) {
 		struct rgmii_adv adv_lp;
 
@@ -549,7 +564,7 @@ static void stmmac_get_ethtool_stats(struct net_device *dev,
 					     (*(u32 *)p);
 			}
 		}
-		if (priv->eee_enabled) {
+		if (priv->eee_enabled && priv->phydev) {
 			int val = phy_get_eee_err(priv->phydev);
 			if (val)
 				priv->xstats.phy_eee_wakeup_error_n = val;
@@ -664,6 +679,8 @@ static int stmmac_ethtool_op_get_eee(struct net_device *dev,
 
 	if (!priv->dma_cap.eee)
 		return -EOPNOTSUPP;
+	if (!priv->phydev)
+		return -ENODEV;
 
 	edata->eee_enabled = priv->eee_enabled;
 	edata->eee_active = priv->eee_active;
@@ -680,6 +697,8 @@ static int stmmac_ethtool_op_set_eee(struct net_device *dev,
 
 	if (!priv->dma_cap.eee)
 		return -EOPNOTSUPP;
+	if (!priv->phydev || !dev->phydev)
+		return -ENODEV;
 
 	if (!edata->eee_enabled)
 		stmmac_disable_eee_mode(priv);

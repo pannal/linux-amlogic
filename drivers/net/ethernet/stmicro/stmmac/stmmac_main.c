@@ -123,6 +123,9 @@ module_param(chain_mode, int, S_IRUGO);
 MODULE_PARM_DESC(chain_mode, "To use chain instead of ring mode");
 
 static irqreturn_t stmmac_interrupt(int irq, void *dev_id);
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+static void stmmac_set_rx_mode(struct net_device *dev);
+#endif
 
 #ifdef CONFIG_DEBUG_FS
 static int stmmac_init_fs(struct net_device *dev);
@@ -1030,6 +1033,7 @@ static int stmmac_init_rx_buffers(struct stmmac_priv *priv, struct dma_desc *p,
 	if (dma_mapping_error(priv->device, priv->rx_skbuff_dma[i])) {
 		pr_err("%s: DMA mapping error\n", __func__);
 		dev_kfree_skb_any(skb);
+		priv->rx_skbuff[i] = NULL;
 		return -EINVAL;
 	}
 
@@ -1933,7 +1937,7 @@ static int stmmac_open(struct net_device *dev)
 	if (unlikely(ret < 0)) {
 		pr_err("%s: ERROR: allocating the IRQ %d (error: %d)\n",
 		       __func__, dev->irq, ret);
-		goto init_error;
+		goto irq_error;
 	}
 
 	/* Request the Wake IRQ in case of another line is used for WoL */
@@ -1964,6 +1968,14 @@ static int stmmac_open(struct net_device *dev)
 	queue_delayed_work(moniter_tx_wq, &moniter_tx_worker, HZ);
 #endif
 #ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	if (priv->plat->calibration_init) {
+		/* hw_setup() reset the MAC filters; a quiet reopen bypasses
+		 * dev_open(), which would otherwise replay them.
+		 */
+		netif_addr_lock_bh(dev);
+		stmmac_set_rx_mode(dev);
+		netif_addr_unlock_bh(dev);
+	}
 	priv->calibration_open = true;
 #endif
 	return 0;
@@ -1973,6 +1985,20 @@ lpiirq_error:
 		free_irq(priv->wol_irq, dev);
 wolirq_error:
 	free_irq(dev->irq, dev);
+irq_error:
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	/* Resume can retry a failed open repeatedly; undo hw_setup() each time. */
+	if (priv->plat->calibration_init) {
+		del_timer_sync(&priv->txtimer);
+		priv->hw->dma->stop_tx(priv->ioaddr);
+		priv->hw->dma->stop_rx(priv->ioaddr);
+		stmmac_set_mac(priv->ioaddr, false);
+#ifdef CONFIG_DEBUG_FS
+		stmmac_exit_fs(dev);
+#endif
+		stmmac_release_ptp(priv);
+	}
+#endif
 
 init_error:
 	free_dma_desc_resources(priv);
@@ -3860,6 +3886,10 @@ int stmmac_resume(struct device *dev)
 		 * command cannot interleave; the interface stays administratively up.
 		 */
 		rtnl_lock();
+		/* The queue was just started; wait out any transmit in flight
+		 * before stmmac_release() frees the rings.
+		 */
+		netif_tx_disable(ndev);
 		stmmac_release(ndev);
 		ret = stmmac_open(ndev);
 		rtnl_unlock();

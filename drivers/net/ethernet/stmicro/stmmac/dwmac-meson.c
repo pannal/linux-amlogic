@@ -83,6 +83,8 @@ struct meson_dwmac {
 	int calibration_error;
 	int calibration_index;
 	int calibration_accepted;
+	int calibration_rejected;
+	bool calibration_reopening;
 	int calibration_interface;
 	u32 calibration_default_mc;
 	u32 calibration_default_delay;
@@ -435,39 +437,89 @@ static int meson_calibration_init(void *data, struct phy_device *phy)
 		return 0;
 	dwmac->calibration_generation++;
 	dwmac->calibration_applied = false;
+	/* A normal open follows a down, which ends any earlier reopen sequence. */
+	if (!dwmac->calibration_reopening)
+		dwmac->calibration_reopen_attempts = 0;
 	if (!phy) {
+		/* Without a PHY nothing can be checked; run the vendor timing. */
+		dwmac->calibration_index = -1;
+		meson_calibration_write(dwmac, NULL, -1, false);
 		ret = -ENODEV;
 		goto report;
 	}
 
 	mutex_lock(&phy->lock);
-	ret = meson_calibration_check(dwmac, phy);
-	if (!ret) {
-		meson_calibration_write(dwmac, phy, dwmac->calibration_index, false);
-		dwmac->calibration_applied = true;
+	/* The vendor timing needs no check; only a calibrated index can double the PHY delay. */
+	ret = dwmac->calibration_index >= 0 ?
+	      meson_calibration_check(dwmac, phy) : 0;
+	if (ret && ret != -EOPNOTSUPP && dwmac->calibration_reopening &&
+	    dwmac->calibration_reopen_attempts < CALIBRATION_REOPEN_RETRIES) {
+		/* A quiet reopen retries later, keeping the accepted timing.
+		 * Once the fast retries are used up, open with the vendor timing.
+		 */
+		mutex_unlock(&phy->lock);
+		dwmac->calibration_error = ret;
+		return ret;
 	}
+	if (ret == -EOPNOTSUPP) {
+		/* Open with the vendor timing rather than failing the interface;
+		 * the rejected index stays visible so Settings can explain it.
+		 */
+		dwmac->calibration_rejected = dwmac->calibration_index;
+		if (dwmac->calibration_accepted == dwmac->calibration_index)
+			dwmac->calibration_accepted = -1;
+		dwmac->calibration_index = -1;
+	} else if (ret) {
+		/* A transient MDIO error: run the vendor timing for now but keep
+		 * the accepted timing so a later profile write can restore it.
+		 */
+		dwmac->calibration_index = -1;
+	} else if (dwmac->calibration_index >= 0) {
+		dwmac->calibration_rejected = -1;
+	}
+	/* Always write, so a refused timing never leaves stale registers behind. */
+	meson_calibration_write(dwmac, phy, dwmac->calibration_index, false);
+	dwmac->calibration_applied = !ret;
 	mutex_unlock(&phy->lock);
 report:
 	dwmac->calibration_error = ret;
 	if (ret)
-		dev_err(dwmac->dev, "Ethernet calibration apply failed: %d\n", ret);
-	/* Unsupported calibration must not disable uncalibrated vendor networking. */
-	return dwmac->calibration_index < 0 ? 0 : ret;
+		dev_err(dwmac->dev, "Ethernet calibration apply failed: %d, rejected index %d\n",
+			ret, dwmac->calibration_rejected);
+	/* Calibration must never keep the interface from opening. */
+	return 0;
+}
+
+/* Caller holds RTNL. True while resume has left the interface up but stopped. */
+static bool meson_calibration_stopped(struct meson_dwmac *dwmac)
+{
+	struct net_device *ndev = dwmac->calibration_dev;
+	struct stmmac_priv *priv = netdev_priv(ndev);
+
+	return netif_running(ndev) && !priv->calibration_open;
+}
+
+static void meson_calibration_reopen_done(struct meson_dwmac *dwmac)
+{
+	dwmac->calibration_reopen_pending = false;
+	dwmac->calibration_reopen_attempts = 0;
+	cancel_delayed_work(&dwmac->calibration_reopen);
 }
 
 /* Caller holds RTNL. Quietly reopens an interface that resume left up but
- * stopped, retrying briefly and then from delayed work so a transient DMA
- * allocation failure does not leave onboard Ethernet down until reboot.
- * If the interface was taken down meanwhile, the next dev_open() applies.
+ * stopped, retrying briefly, then every 5 s and finally every minute from
+ * delayed work, so a transient DMA allocation failure does not leave onboard
+ * Ethernet down until reboot. If the interface was taken down meanwhile,
+ * the next dev_open() applies.
  */
 static int meson_calibration_reopen(struct meson_dwmac *dwmac)
 {
 	struct net_device *ndev = dwmac->calibration_dev;
-	struct stmmac_priv *priv = netdev_priv(ndev);
 	int attempt, ret = 0;
 
+	dwmac->calibration_reopening = true;
 	for (attempt = 0; attempt < CALIBRATION_REOPEN_TRIES; attempt++) {
-		if (!netif_running(ndev) || priv->calibration_open)
+		if (!meson_calibration_stopped(dwmac))
 			break;
 		if (attempt)
 			msleep(300);
@@ -475,10 +527,9 @@ static int meson_calibration_reopen(struct meson_dwmac *dwmac)
 		if (!ret)
 			break;
 	}
+	dwmac->calibration_reopening = false;
 	if (!ret) {
-		dwmac->calibration_reopen_pending = false;
-		dwmac->calibration_reopen_attempts = 0;
-		cancel_delayed_work(&dwmac->calibration_reopen);
+		meson_calibration_reopen_done(dwmac);
 		return 0;
 	}
 	dwmac->calibration_applied = false;
@@ -489,9 +540,13 @@ static int meson_calibration_reopen(struct meson_dwmac *dwmac)
 	if (dwmac->calibration_reopen_attempts < CALIBRATION_REOPEN_RETRIES) {
 		dwmac->calibration_reopen_attempts++;
 		mod_delayed_work(system_wq, &dwmac->calibration_reopen, 5 * HZ);
-	} else {
-		dev_err(dwmac->dev, "Ethernet calibration could not reopen interface: %d\n", ret);
+		return ret;
 	}
+	if (dwmac->calibration_reopen_attempts == CALIBRATION_REOPEN_RETRIES) {
+		dwmac->calibration_reopen_attempts++;
+		dev_err(dwmac->dev, "Ethernet calibration could not reopen interface: %d, retrying every minute\n", ret);
+	}
+	mod_delayed_work(system_wq, &dwmac->calibration_reopen, 60 * HZ);
 	return ret;
 }
 
@@ -507,13 +562,28 @@ static int meson_calibration_switch(struct meson_dwmac *dwmac, int index,
 	int ret;
 
 	if (dwmac->calibration_reopen_pending) {
-		dwmac->calibration_index = index;
-		return meson_calibration_reopen(dwmac);
+		if (meson_calibration_stopped(dwmac)) {
+			int staged = dwmac->calibration_index;
+
+			dwmac->calibration_index = index;
+			ret = meson_calibration_reopen(dwmac);
+			/* A refused command must not stay staged for a later open. */
+			if (ret)
+				dwmac->calibration_index = staged;
+			/* The reopen falls back to vendor timing if the PHY refuses this one. */
+			else if (index >= 0 && dwmac->calibration_index != index)
+				ret = dwmac->calibration_error ?: -EIO;
+			return ret;
+		}
+		/* Reopened or closed meanwhile; switch normally below. */
+		meson_calibration_reopen_done(dwmac);
 	}
 	if (!netif_running(ndev) || !phy) {
 		/* stmmac_open() applies and checks the timing on the next open. */
 		dwmac->calibration_index = index;
 		dwmac->calibration_applied = false;
+		dwmac->calibration_rejected = -1;
+		dwmac->calibration_error = 0;
 		return 0;
 	}
 	mutex_lock(&phy->lock);
@@ -523,6 +593,7 @@ static int meson_calibration_switch(struct meson_dwmac *dwmac, int index,
 		meson_calibration_write(dwmac, phy, index, true);
 		dwmac->calibration_generation++;
 		dwmac->calibration_applied = true;
+		dwmac->calibration_rejected = -1;
 	}
 	mutex_unlock(&phy->lock);
 	dwmac->calibration_error = ret;
@@ -548,6 +619,10 @@ static void meson_calibration_retry(struct work_struct *work)
 		goto unlock;
 	if (dwmac->calibration_suspending) {
 		mod_delayed_work(system_wq, &dwmac->calibration_reopen, 5 * HZ);
+		goto unlock;
+	}
+	if (!meson_calibration_stopped(dwmac)) {
+		meson_calibration_reopen_done(dwmac);
 		goto unlock;
 	}
 	if (!dwmac->calibration_lease)
@@ -595,13 +670,15 @@ static ssize_t ce_calibration_show(struct device *dev,
 		"{\"abi\":1,\"backend\":\"am6b-rtl8211f-v1\","
 		"\"index\":%d,\"default_index\":%u,\"lease\":%s,\"applied\":%s,"
 		"\"error\":%d,\"generation\":%u,\"running\":%s,"
-		"\"reopen_pending\":%s}\n",
+		"\"reopen_pending\":%s,\"rejected\":%d}\n",
 		dwmac->calibration_index, dwmac->calibration_default_index,
 		dwmac->calibration_lease ? "true" : "false",
 		dwmac->calibration_applied ? "true" : "false",
 		dwmac->calibration_error, dwmac->calibration_generation,
 		netif_running(ndev) && priv->calibration_open ? "true" : "false",
-		dwmac->calibration_reopen_pending ? "true" : "false");
+		dwmac->calibration_reopen_pending &&
+		meson_calibration_stopped(dwmac) ? "true" : "false",
+		dwmac->calibration_rejected);
 	rtnl_unlock();
 	return count;
 }
@@ -729,6 +806,7 @@ static void meson_calibration_register(struct meson_dwmac *dwmac,
 	dwmac->calibration_interface = priv->plat->interface;
 	dwmac->calibration_index = -1;
 	dwmac->calibration_accepted = -1;
+	dwmac->calibration_rejected = -1;
 	dwmac->calibration_supported = true;
 	INIT_DELAYED_WORK(&dwmac->calibration_timeout, meson_calibration_expire);
 	INIT_DELAYED_WORK(&dwmac->calibration_reopen, meson_calibration_retry);
@@ -1023,8 +1101,15 @@ static int meson6_dwmac_resume(struct device *dev)
 			dwmac_meson_cfg_ctrl(phy_analog_config_addr, ppdev);
 		}
 	}
+	/* stmmac_resume() reopens like a quiet reopen: a transient PHY error
+	 * fails it, so the retry below keeps the accepted timing.
+	 */
+	dwmac->calibration_reopening = dwmac->calibration_supported;
+	/* Each resume starts with a fresh fast-retry budget. */
+	dwmac->calibration_reopen_attempts = 0;
 	ret = stmmac_pltfr_resume(dev);
 	rtnl_lock();
+	dwmac->calibration_reopening = false;
 	dwmac->calibration_suspending = false;
 	/* stmmac_resume() reopens through calibration; do not stay stopped on failure. */
 	if (dwmac->calibration_supported && netif_running(ndev) &&
