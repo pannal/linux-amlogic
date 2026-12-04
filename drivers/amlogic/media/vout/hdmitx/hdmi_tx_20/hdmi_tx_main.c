@@ -2218,11 +2218,25 @@ static bool hdmitx_hdr_transport_ok(struct hdmitx_dev *hdev)
 }
 
 /*
+ * No HPD edge since the plugin worker cleared its event: an edge between
+ * its EDID read and the modeset's link snapshot is not caught by the link
+ * check, but the IRQ leaves a PLUGIN or PLUGOUT event behind.
+ */
+static bool hdmitx_plugin_hpd_steady(struct hdmitx_dev *hdev)
+{
+	return READ_ONCE(hdev->rhpd_state) &&
+		!(READ_ONCE(hdev->hdmitx_event) &
+		  (HDMI_TX_HPD_PLUGIN | HDMI_TX_HPD_PLUGOUT));
+}
+
+/*
  * The plugin worker runs its full modeset (fresh EDID, PHY, timing, AVI)
- * before it publishes hpd_state, so hdmitx_same_mode_plugin stands in for
- * HPD here as it does for the same-mode record.  Any HPD edge after the
- * modeset's link snapshot still fails the link check, and hpd_state is
- * re-checked live by hdmitx_hdr_transport_ok() before each use.
+ * before it publishes hpd_state, so the plugin flag stands in for HPD here
+ * as it does for the same-mode record, provided HPD stayed up throughout
+ * and the fresh EDID advertises the programmed format (the plugin modeset
+ * may keep a forced mode).  Any HPD edge after the modeset's link snapshot
+ * still fails the link check, and hpd_state is re-checked live by
+ * hdmitx_hdr_transport_ok() before each use.
  */
 static void hdmitx_hdr_commit(struct hdmitx_dev *hdev, int ret, int link)
 {
@@ -2231,14 +2245,18 @@ static void hdmitx_hdr_commit(struct hdmitx_dev *hdev, int ret, int link)
 	struct vinfo_s *v = hdev->vinfo;
 	unsigned long flags;
 	int gen;
+	bool plugin_ok;
 
+	plugin_ok = hdmitx_same_mode_plugin && p &&
+		hdmitx_edid_check_valid_mode(hdev, p);
 	spin_lock_irqsave(&hdev->edid_spinlock, flags);
 	b->applied_valid = false;
 	hdmitx_hdr_forget(hdev);
 	gen = atomic_read(&b->transport_gen);
 	if (ret >= 0 && link == atomic_read(&b->link_gen) &&
 	    b->initialized && !b->closing && !b->failed && !READ_ONCE(b->untrusted) &&
-	    hdev->ready && (hdev->hpd_state || hdmitx_same_mode_plugin) &&
+	    hdev->ready && (hdev->hpd_state ||
+	     (plugin_ok && hdmitx_plugin_hpd_steady(hdev))) &&
 	    hdev->cur_VIC != HDMI_Unknown &&
 	    p && v && hdev->cur_video_param &&
 	    hdev->cur_video_param->VIC == hdev->cur_VIC) {

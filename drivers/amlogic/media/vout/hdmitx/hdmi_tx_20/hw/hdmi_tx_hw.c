@@ -3429,11 +3429,16 @@ static const char * const hdmitx_debug_read_only_cmds[] = {
 
 static bool hdmitx_debug_read_only(const char *cmd)
 {
+	size_t len = strlen(cmd);
 	unsigned int i;
 
+	/* a shell write to the debug node keeps its trailing newline */
+	if (len && cmd[len - 1] == '\n')
+		len--;
 	for (i = 0; i < sizeof(hdmitx_debug_read_only_cmds) /
 		    sizeof(hdmitx_debug_read_only_cmds[0]); i++)
-		if (strcmp(cmd, hdmitx_debug_read_only_cmds[i]) == 0)
+		if (strlen(hdmitx_debug_read_only_cmds[i]) == len &&
+		    strncmp(cmd, hdmitx_debug_read_only_cmds[i], len) == 0)
 			return true;
 	return false;
 }
