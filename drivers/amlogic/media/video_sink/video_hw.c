@@ -983,11 +983,19 @@ static void vd1_set_dcu(
 			0x80 << (u + 10) |
 			0x80 << v);
 		/* chroma formatter */
-		r = HFORMATTER_REPEAT |
-			HFORMATTER_YC_RATIO_2_1 |
+		r = HFORMATTER_YC_RATIO_2_1 |
 			HFORMATTER_EN |
 			(0x8 << VFORMATTER_PHASE_BIT) |
 			VFORMATTER_EN;
+		/*
+		 * Interpolate between the chroma samples, at the position the
+		 * stream signals. Dolby Vision keeps the repeat: core 1 takes
+		 * only the even pixels, which hold the samples either way.
+		 */
+		if (sited && !is_dolby_vision_on())
+			r |= chroma_hsiting(loc, false);
+		else
+			r |= HFORMATTER_REPEAT;
 		if (is_dovi_tv_on())
 			r |= VFORMATTER_ALWAYS_RPT |
 				(0x0 << VFORMATTER_INIPHASE_BIT);
