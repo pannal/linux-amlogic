@@ -897,7 +897,11 @@ static void ceca_reset(bool rx_stall)
 	mutex_unlock(&cec_dev->cec_tx_mutex);
 }
 
-/* A stall must hold for at least one task period before the reset. */
+/*
+ * A stall must hold for at least one task period before the reset. The
+ * check does not need a claimed logical address: the controller receives
+ * broadcasts and NACKs them during a stall without one.
+ */
 static void ceca_check(unsigned int cec_cfg)
 {
 	static unsigned long stalled_since;
@@ -905,7 +909,7 @@ static void ceca_check(unsigned int cec_cfg)
 	bool stalled = (cec_cfg & CEC_FUNC_CFG_CEC_ON) &&
 		       cec_dev->cec_suspend == CEC_PW_POWER_ON &&
 		       ee_cec == CEC_A && cec_dev->cec_num == ENABLE_ONE_CEC &&
-		       cec_dev->cec_info.addr_enable && ceca_rx_stalled();
+		       ceca_rx_stalled();
 
 	if (stalled && !stalled_before)
 		stalled_since = jiffies;
