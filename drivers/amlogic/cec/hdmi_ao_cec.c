@@ -3232,6 +3232,11 @@ static int aml_cec_remove(struct platform_device *pdev)
 		else
 			free_irq(cec_dev->irq_ceca, (void *)cec_dev);
 	}
+	/*
+	 * The tasklet uses last_cec_msg and queues cec_work. Drain the tasklet
+	 * after the irq stops and before those are freed.
+	 */
+	tasklet_kill(&ceca_tasklet);
 	kfree(last_cec_msg);
 #ifdef CEC_MAIL_BOX
 	if (cec_dev->cec_wakeup_wq) {
@@ -3243,8 +3248,6 @@ static int aml_cec_remove(struct platform_device *pdev)
 		cancel_delayed_work_sync(&cec_dev->cec_work);
 		destroy_workqueue(cec_dev->cec_thread);
 	}
-	/* the tasklet can schedule itself; drain it after its users stop */
-	tasklet_kill(&ceca_tasklet);
 #ifdef CONFIG_AMLOGIC_HDMITX
 	hdmitx_event_notifier_unregist(&hdmitx_notifier_nb);
 #endif
@@ -3316,7 +3319,9 @@ static void aml_cec_pm_complete(struct device *dev)
 		/* cec_set_uevent(CEC_PWR_UEVENT, CEC_WAKEUP_NORMAL); */
 	}
 #endif
+	mutex_lock(&cec_dev->cec_tx_mutex);
 	ceca_reset_blocked = false;
+	mutex_unlock(&cec_dev->cec_tx_mutex);
 	CEC_ERR("%s\n", __func__);
 }
 
