@@ -423,48 +423,59 @@ static int check_fbc_special(unsigned char *edid_dat)
 		return 0;
 }
 
+static void clear_vsdb_phy_addr(struct hdmitx_dev *hdev)
+{
+	struct vsdb_phyaddr *vsdb = &hdev->hdmi_info.vsdb_phy_addr;
+
+	memset(vsdb, 0, sizeof(*vsdb));
+	vsdb_local = *vsdb;
+	hdev->physical_addr = 0xffff;
+	rx_edid_physical_addr(0, 0, 0, 0);
+}
+
+/*
+ * Find the HDMI VSDB in one 128-byte CTA extension block and take the physical
+ * address from it. Other vendor blocks (HDR10+, Dolby Vision, AMD, ...) may
+ * come first, so only a block with the HDMI OUI may set the address.
+ * Return 0 if found, -1 if not.
+ */
 int Edid_Parse_check_HDMI_VSDB(struct hdmitx_dev *hdev,
 	unsigned char *buff)
 {
-	int ret = 0;
 	struct hdmitx_info *info = &(hdev->hdmi_info);
-	unsigned char  VSpecificBoundary, BlockAddr, len;
-	int temp_addr = 0;
+	unsigned char end = buff[2];
+	unsigned int addr, len;
 
-	VSpecificBoundary = buff[2];
+	/* tag 0x0: see hdmitx_edid_block_parse() */
+	if ((buff[0] != 0x02 && buff[0] != 0x0) || end > 127)
+		return -1;
 
-	if (VSpecificBoundary < 4)
-		ret = -1;
-	BlockAddr = CEA_DATA_BLOCK_COLLECTION_ADDR_1StP;
-	while (BlockAddr < VSpecificBoundary) {
-		len = buff[BlockAddr] & 0x1F;
-		if ((buff[BlockAddr] & 0xE0) == VENDOR_TAG)
+	for (addr = CEA_DATA_BLOCK_COLLECTION_ADDR_1StP; addr < end;
+	     addr += len + 1) {
+		len = buff[addr] & 0x1F;
+		if (addr + len >= end)
 			break;
-		temp_addr = BlockAddr + len + 1;
-		if (temp_addr >= VSpecificBoundary)
-			break;
-		BlockAddr = BlockAddr + len + 1;
+		/* 3 bytes of OUI and 2 bytes of physical address */
+		if ((buff[addr] & 0xE0) != VENDOR_TAG || len < 5)
+			continue;
+		if ((buff[addr + 1] != GET_OUI_BYTE0(HDMI_IEEEOUI)) ||
+			(buff[addr + 2] != GET_OUI_BYTE1(HDMI_IEEEOUI)) ||
+			(buff[addr + 3] != GET_OUI_BYTE2(HDMI_IEEEOUI)))
+			continue;
+
+		set_vsdb_phy_addr(hdev, &info->vsdb_phy_addr, &buff[addr]);
+		if ((check_fbc_special(&hdev->EDID_buf[0])) ||
+		    (check_fbc_special(&hdev->EDID_buf1[0])))
+			rx_edid_physical_addr(0, 0, 0, 0);
+		else
+			rx_edid_physical_addr(info->vsdb_phy_addr.a,
+				info->vsdb_phy_addr.b,
+				info->vsdb_phy_addr.c,
+				info->vsdb_phy_addr.d);
+		return 0;
 	}
 
-	set_vsdb_phy_addr(hdev, &info->vsdb_phy_addr, &buff[BlockAddr]);
-	if ((check_fbc_special(&hdev->EDID_buf[0])) ||
-	    (check_fbc_special(&hdev->EDID_buf1[0])))
-		rx_edid_physical_addr(0, 0, 0, 0);
-	else
-		rx_edid_physical_addr(info->vsdb_phy_addr.a,
-			info->vsdb_phy_addr.b,
-			info->vsdb_phy_addr.c,
-			info->vsdb_phy_addr.d);
-
-	if (temp_addr >= VSpecificBoundary)
-		ret = -1;
-	else {
-		if ((buff[BlockAddr + 1] != GET_OUI_BYTE0(HDMI_IEEEOUI)) ||
-			(buff[BlockAddr + 2] != GET_OUI_BYTE1(HDMI_IEEEOUI)) ||
-			(buff[BlockAddr + 3] != GET_OUI_BYTE2(HDMI_IEEEOUI)))
-			ret = -1;
-	}
-	return ret;
+	return -1;
 }
 
 /* ----------------------------------------------------------- */
@@ -2612,17 +2623,20 @@ int hdmitx_edid_parse(struct hdmitx_dev *hdmitx_device)
 		BlockCount = EDID_MAX_BLOCK;
 	}
 
+	/* With HF-EEODB the HDMI VSDB is in block 1; after a block map it is
+	 * in a later block. Use the first one found in any extension.
+	 */
+	ret_val = -1;
+	for (i = 1; ret_val && i <= BlockCount && i < EDID_MAX_BLOCK; i++)
+		ret_val = Edid_Parse_check_HDMI_VSDB(hdmitx_device,
+			&EDID_buf[i * 128]);
+	if (ret_val)
+		clear_vsdb_phy_addr(hdmitx_device);
+
 	for (i = 1 ; i <= BlockCount ; i++) {
 		if ((BlockCount > 1) && (i == 1))
 			CheckSum = 0;	   /* ignore the block1 data */
 		else {
-			if ((((BlockCount == 1) && (i == 1)) ||
-				((BlockCount > 1) && (i == 2))) &&
-				(i * 128 < sizeof(hdmitx_device->EDID_buf)))
-				Edid_Parse_check_HDMI_VSDB(
-					hdmitx_device,
-					&EDID_buf[i * 128]);
-
 			for (j = 0, CheckSum = 0 ; j < 128 ; j++) {
 				CheckSum += EDID_buf[i*128 + j];
 				CheckSum &= 0xFF;
