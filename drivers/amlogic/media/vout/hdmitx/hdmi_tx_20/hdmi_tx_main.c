@@ -498,7 +498,7 @@ static enum hdmi_vic hdmitx_apply_edid_color(struct hdmitx_dev *hdev,
 	enum hdmi_color_space cs = p->cs;
 	enum hdmi_vic output;
 	unsigned int max_khz, pixel_khz, i;
-	bool has_base = false, has_420 = false, can_422;
+	bool has_base = false, has_420 = false, fits_base, can_422;
 
 	if (!hdev->edid_parsing || vic == HDMI_Unknown ||
 	    vic >= HDMITX_VIC420_FAKE_OFFSET)
@@ -516,14 +516,21 @@ static enum hdmi_vic hdmitx_apply_edid_color(struct hdmitx_dev *hdev,
 	pixel_khz = p->tmds_clk;
 	max_khz = (rx->Max_TMDS_Clock2 ? rx->Max_TMDS_Clock2 :
 		   rx->Max_TMDS_Clock1) * 5000;
-	can_422 = has_base && (rx->native_Mode & BIT(4)) &&
-		  (!max_khz || pixel_khz <= max_khz);
+	fits_base = has_base && (!max_khz || pixel_khz <= max_khz);
+	can_422 = fits_base && (rx->native_Mode & BIT(4));
 
-	/* A retained 420 suffix can belong to the previous sink. Re-evaluate
-	 * an explicit 422 preference against this receiver at this timing.
+	/* A retained 420 suffix can belong to the previous sink or colour
+	 * preference. Re-evaluate an explicit preference against this receiver
+	 * at this timing.
 	 */
-	if (vic == y420 && can_422 && strstr(hdev->fmt_attr, "422"))
-		cs = COLORSPACE_YUV422;
+	if (vic == y420 && cs == COLORSPACE_YUV420 && fits_base) {
+		if (strstr(hdev->fmt_attr, "rgb"))
+			cs = COLORSPACE_RGB444;
+		else if (can_422 && strstr(hdev->fmt_attr, "422"))
+			cs = COLORSPACE_YUV422;
+		else if (strstr(hdev->fmt_attr, "444"))
+			cs = COLORSPACE_YUV444;
+	}
 
 	if (has_420 && (!has_base || cs == COLORSPACE_YUV420 ||
 			(cs == COLORSPACE_YUV422 && !can_422))) {
@@ -565,6 +572,144 @@ static enum hdmi_vic hdmitx_apply_edid_color(struct hdmitx_dev *hdev,
 	return output;
 }
 
+/* HDMI 2.0 TX ceiling: 600 MHz TMDS character rate, 18 Gbit/s. */
+#define HDMITX_MAX_TMDS_KHZ 600000
+
+/* 4:2:2 always uses 24-bit pixels. 4:2:0 sends two pixels per character. */
+static unsigned int hdmitx_tmds_khz(unsigned int pixel_khz,
+				    enum hdmi_color_space cs,
+				    enum hdmi_color_depth cd)
+{
+	unsigned int bpc;
+
+	if (cs == COLORSPACE_YUV422)
+		return pixel_khz;
+	switch (cd) {
+	case COLORDEPTH_30B:
+		bpc = 10;
+		break;
+	case COLORDEPTH_36B:
+		bpc = 12;
+		break;
+	case COLORDEPTH_48B:
+		bpc = 16;
+		break;
+	default:
+		bpc = 8;
+		break;
+	}
+	if (cs == COLORSPACE_YUV420)
+		return pixel_khz * bpc / 16;
+	return pixel_khz * bpc / 8;
+}
+
+/* The lower of the TX ceiling and the receiver's advertised limit. */
+static unsigned int hdmitx_max_tmds_khz(const struct hdmitx_dev *hdev)
+{
+	const struct rx_cap *rx = &hdev->rxcap;
+	unsigned int rx_khz = (rx->Max_TMDS_Clock2 ? rx->Max_TMDS_Clock2 :
+			       rx->Max_TMDS_Clock1) * 5000;
+
+	if (hdev->edid_parsing && rx_khz && rx_khz < HDMITX_MAX_TMDS_KHZ)
+		return rx_khz;
+	return HDMITX_MAX_TMDS_KHZ;
+}
+
+/* Lower a colour request to max_khz, or leave it alone and return false.
+ * 4:4:4 with an explicit depth keeps that depth, up to 12-bit, in 4:2:2 when
+ * the receiver accepts 4:2:2, so 12-bit 4:2:2 is the 2160p50/60 ceiling. Any
+ * other request keeps its chroma at a lower depth.
+ */
+static bool hdmitx_fit_tmds(const struct hdmitx_dev *hdev, unsigned int max_khz,
+			    enum hdmi_color_space *cs, enum hdmi_color_depth *cd)
+{
+	const unsigned int pixel_khz = hdev->para->tmds_clk;
+	enum hdmi_color_space fit_cs = *cs;
+	enum hdmi_color_depth fit_cd = *cd;
+
+	if (fit_cs == COLORSPACE_YUV444 && strstr(hdev->fmt_attr, "bit") &&
+	    hdev->edid_parsing && (hdev->rxcap.native_Mode & BIT(4)) &&
+	    hdmitx_tmds_khz(pixel_khz, COLORSPACE_YUV422, fit_cd) <= max_khz) {
+		/* 4:2:2 carries at most 12 bits per component. */
+		fit_cs = COLORSPACE_YUV422;
+		if (fit_cd > COLORDEPTH_36B)
+			fit_cd = COLORDEPTH_36B;
+	}
+	while (fit_cd > COLORDEPTH_24B &&
+	       hdmitx_tmds_khz(pixel_khz, fit_cs, fit_cd) > max_khz)
+		fit_cd--;
+	if (hdmitx_tmds_khz(pixel_khz, fit_cs, fit_cd) > max_khz)
+		return false;
+	*cs = fit_cs;
+	*cd = fit_cd;
+	return true;
+}
+
+/* Keep ordinary output within the receiver's TMDS limit. Where no colour
+ * reaches that limit, as at 2160p60 on an HDMI 1.4 receiver, still keep the
+ * TX within the 18 Gbit/s it can generate. fmt_attr stays the user's
+ * preference.
+ */
+static void hdmitx_fit_tmds_budget(struct hdmitx_dev *hdev)
+{
+	struct hdmi_format_para *p = hdev->para;
+	const unsigned int max_khz = hdmitx_max_tmds_khz(hdev);
+	const unsigned int need_khz = hdmitx_tmds_khz(p->tmds_clk, p->cs, p->cd);
+	enum hdmi_color_space cs = p->cs;
+	enum hdmi_color_depth cd = p->cd;
+
+	if (need_khz <= max_khz)
+		return;
+	if (!hdmitx_fit_tmds(hdev, max_khz, &cs, &cd) &&
+	    (need_khz <= HDMITX_MAX_TMDS_KHZ ||
+	     !hdmitx_fit_tmds(hdev, HDMITX_MAX_TMDS_KHZ, &cs, &cd))) {
+		pr_info("hdmitx: VIC %d needs %u kHz TMDS, above the %u kHz limit, and no colour fits\n",
+			p->vic, need_khz, max_khz);
+		return;
+	}
+	p->cs = cs;
+	p->cd = cd;
+	pr_info("hdmitx: VIC %d needs %u kHz TMDS, above the %u kHz limit: sending %s,%s at %u kHz\n",
+		p->vic, need_khz, max_khz, hdmi_get_str_cs(p),
+		hdmi_get_str_cd(p), hdmitx_tmds_khz(p->tmds_clk, cs, cd));
+}
+
+/* The low-latency Dolby Vision 4:4:4 tunnel carries 12-bit YCbCr. Where that
+ * exceeds the TMDS limit, such as at 2160p50/60, use the 4:2:2 12-bit tunnel:
+ * the Dolby Vision core output is the same for both.
+ */
+static enum mode_type hdmitx_fit_dv_tunnel(const struct hdmitx_dev *hdev,
+					   enum mode_type tunnel)
+{
+	if (tunnel == YUV444_10_12BIT &&
+	    hdmitx_tmds_khz(hdev->para->tmds_clk, COLORSPACE_YUV444,
+			    COLORDEPTH_36B) > hdmitx_max_tmds_khz(hdev))
+		return YUV422_BIT12;
+	return tunnel;
+}
+
+/* No Dolby Vision tunnel is 4:2:0, but the mode name or fmt_attr can still ask
+ * for it. The 4:2:0 VIC halves the HDMI pixel clock, so send the tunnel on the
+ * normal VIC, unless the receiver only lists the timing in 4:2:0.
+ */
+static enum hdmi_vic hdmitx_dv_tunnel_vic(const struct hdmitx_dev *hdev,
+					  enum hdmi_vic vic)
+{
+	const struct rx_cap *rx = &hdev->rxcap;
+	enum hdmi_vic base = vic & HDMITX_VIC_MASK;
+	unsigned int i;
+
+	if (vic < HDMITX_VIC420_OFFSET || vic >= HDMITX_VIC420_FAKE_OFFSET)
+		return vic;
+	if (!hdev->edid_parsing)
+		return base;
+	for (i = 0; i < rx->VIC_count && i < VIC_MAX_NUM; i++) {
+		if (rx->VIC[i] == base)
+			return base;
+	}
+	return vic;
+}
+
 static  int  set_disp_mode(const char *mode)
 {
 	int ret =  -1;
@@ -593,8 +738,10 @@ static  int  set_disp_mode(const char *mode)
 		vic = HDMI_1080p50;
 
 	hdmitx_device.cur_VIC = HDMI_Unknown;
-	if (!hdmitx_native_dv_tunnel(hdev))
+	if (!hdmitx_native_dv_tunnel(hdev)) {
 		vic = hdmitx_apply_edid_color(hdev, vic);
+		hdmitx_fit_tmds_budget(hdev);
+	}
 	ret = hdmitx_set_display(&hdmitx_device, vic);
 	if (ret >= 0) {
 		hdmitx_device.hwop.cntl(&hdmitx_device,
@@ -844,6 +991,8 @@ static int set_disp_mode_auto_locked(void)
 	// DV tunnel mode overrides.
 	int effective_eotf = (xbmc_dv_non_ipt) ?
 		EOTF_T_NULL : hdev->hdmi_current_eotf_type;
+	enum mode_type tunnel =
+		hdmitx_fit_dv_tunnel(hdev, hdev->hdmi_current_tunnel_mode);
 
 	// force colour subsampling when DV mode
 	switch (effective_eotf) {
@@ -852,7 +1001,7 @@ static int set_disp_mode_auto_locked(void)
 		case EOTF_T_DV_AHEAD:
 			{
 				int cs = para->cs;
-				switch (hdev->hdmi_current_tunnel_mode) {
+				switch (tunnel) {
 					case RGB_8BIT:
 					case RGB_10_12BIT:
 						para->cs = COLORSPACE_YUV444;
@@ -884,7 +1033,7 @@ static int set_disp_mode_auto_locked(void)
 			{
 				const struct dv_info *dv_info = &hdev->rxcap.dv_info;
 				int cd = para->cd;
-				switch (hdev->hdmi_current_tunnel_mode) {
+				switch (tunnel) {
 					case RGB_8BIT:
 							para->cd = COLORDEPTH_24B;
 						break;
@@ -971,7 +1120,10 @@ static int set_disp_mode_auto_locked(void)
 
 	if (!hdmitx_native_dv_tunnel(hdev)) {
 		vic = hdmitx_apply_edid_color(hdev, vic);
+		hdmitx_fit_tmds_budget(hdev);
 		para = hdev->para;
+	} else {
+		vic = hdmitx_dv_tunnel_vic(hdev, vic);
 	}
 
 	pr_info("set_disp_mode_auto - cd [%d] cs [%s]\n",
@@ -1118,6 +1270,13 @@ ssize_t store_attr(struct device *dev,
 			 !(hdmitx_device.rxcap.native_Mode & BIT(4)))
 			hdmitx_device.para->cs = active_cs;
 	}
+	/* Nor a colour the active timing cannot carry at the active depth. */
+	if (hdmitx_device.ready && hdmitx_device.cur_VIC != HDMI_Unknown &&
+	    !hdmitx_native_dv_tunnel(&hdmitx_device) &&
+	    hdmitx_tmds_khz(hdmitx_device.para->tmds_clk,
+			    hdmitx_device.para->cs, hdmitx_device.para->cd) >
+	    hdmitx_max_tmds_khz(&hdmitx_device))
+		hdmitx_device.para->cs = active_cs;
 
 	now = strstr(hdmitx_device.fmt_attr, "now");
 	if (now) {
@@ -2087,6 +2246,7 @@ static void hdmitx_read_current_para(struct hdmitx_dev *hdev, bool ordinary)
 			hdev->para->cd = COLORDEPTH_36B;
 		}
 		hdmitx_apply_edid_color(hdev, hdmitx_edid_vic_tab_map_vic(mode));
+		hdmitx_fit_tmds_budget(hdev);
 	}
 }
 
@@ -2484,6 +2644,8 @@ void hdmitx_set_vsif_pkt(enum eotf_type type,
 			 */
 			hdev->hwop.cntlconfig(hdev, CONF_AVI_BT2020,
 				SET_AVI_BT2020);/*BT2020*/
+			/* Signal what the modeset sends for this tunnel. */
+			tunnel_mode = hdmitx_fit_dv_tunnel(hdev, tunnel_mode);
 			if (tunnel_mode == RGB_10_12BIT) {/*10/12bit RGB444*/
 				hdev->hwop.cntlconfig(hdev,
 					CONF_AVI_RGBYCC_INDIC,
@@ -6710,6 +6872,11 @@ static bool is_cur_tmds_div40(struct hdmitx_dev *hdev, bool programmed)
 	struct hdmi_format_para *para1 = NULL;
 	struct hdmi_format_para *para2 = NULL;
 	unsigned int act_clk = 0;
+	unsigned int tmds_clk = 0;
+	enum hdmi_color_space cs = COLORSPACE_RGB444;
+	enum hdmi_color_depth cd = COLORDEPTH_24B;
+	bool active = false;
+	unsigned long flags;
 
 	if (!hdev)
 		return 0;
@@ -6723,20 +6890,37 @@ static bool is_cur_tmds_div40(struct hdmitx_dev *hdev, bool programmed)
 	}
 	pr_info("hdmitx: mode name %s\n", para1->name);
 	if (programmed && hdev->cur_VIC >= HDMITX_VIC420_OFFSET &&
-	    hdev->cur_VIC < HDMITX_VIC420_FAKE_OFFSET &&
-	    !hdmitx_native_dv_tunnel(hdev))
+	    hdev->cur_VIC < HDMITX_VIC420_FAKE_OFFSET)
 		return hdev->div40;
-	para2 = hdmi_tst_fmt_name(para1->name, hdev->fmt_attr);
-	if (!para2) {
-		pr_info("%s[%d]\n", __func__, __LINE__);
-		return 0;
+	/* EDID and TMDS budget rules and DV tunnels can program another colour
+	 * than attr. DV and HDR packet updates rewrite it under edid_spinlock.
+	 */
+	if (programmed) {
+		spin_lock_irqsave(&hdev->edid_spinlock, flags);
+		active = hdev->para->vic == hdev->cur_VIC;
+		if (active) {
+			tmds_clk = hdev->para->tmds_clk;
+			cs = hdev->para->cs;
+			cd = hdev->para->cd;
+		}
+		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 	}
-	pr_info("hdmitx: tmds clock %d\n", para2->tmds_clk / 1000);
-	act_clk = para2->tmds_clk / 1000;
-	if (para2->cs == COLORSPACE_YUV420)
+	if (!active) {
+		para2 = hdmi_tst_fmt_name(para1->name, hdev->fmt_attr);
+		if (!para2) {
+			pr_info("%s[%d]\n", __func__, __LINE__);
+			return 0;
+		}
+		tmds_clk = para2->tmds_clk;
+		cs = para2->cs;
+		cd = para2->cd;
+	}
+	pr_info("hdmitx: tmds clock %d\n", tmds_clk / 1000);
+	act_clk = tmds_clk / 1000;
+	if (cs == COLORSPACE_YUV420)
 		act_clk = act_clk / 2;
-	if (para2->cs != COLORSPACE_YUV422) {
-		switch (para2->cd) {
+	if (cs != COLORSPACE_YUV422) {
+		switch (cd) {
 		case COLORDEPTH_30B:
 			act_clk = act_clk * 5 / 4;
 			break;
