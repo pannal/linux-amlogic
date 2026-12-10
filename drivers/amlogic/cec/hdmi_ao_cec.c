@@ -83,6 +83,7 @@ MODULE_PARM_DESC(enable_cec_mailbox, "Enable SCPI mailbox sync in cec_save_mail_
 static struct dbgflg stdbgflg;
 static int phy_addr_test;
 static struct tasklet_struct ceca_tasklet;
+static bool ceca_reset_blocked;
 static enum cec_tx_ret cec_tx_result;
 
 static unsigned char rx_msg[MAX_MSG];
@@ -348,19 +349,18 @@ static void ceca_tasklet_pro(unsigned long arg)
 	dwork = &cec_dev->cec_work;
 	intr_stat = ao_ceca_intr_stat();
 	/*dprintk(L_2, "ceca_tsklet 0x%x\n", intr_stat);*/
-	if (intr_stat & AO_CEC_TX_INT) {
-		/* cec a tx intr */
-		ceca_tx_irq_handle();
-		return;
-	} else if (intr_stat & AO_CEC_RX_INT) {
-		/* cec a rx intr */
-		if ((-1) == ceca_rx_irq_handle(rx_msg, &rx_len))
-			return;
-
+	/* rx first: tx error recovery resets the controller */
+	if ((intr_stat & AO_CEC_RX_INT) &&
+	    ceca_rx_irq_handle(rx_msg, &rx_len) != -1) {
 		cec_store_msg_to_buff(rx_len, rx_msg);
 		cec_new_msg_push();
 		mod_delayed_work(cec_dev->cec_thread, dwork, 0);
 	}
+	if (intr_stat & AO_CEC_TX_INT)
+		ceca_tx_irq_handle();
+	/* edge irq: a cause raised during this pass gives no new edge */
+	if (ao_ceca_intr_stat() & (AO_CEC_TX_INT | AO_CEC_RX_INT))
+		tasklet_schedule(&ceca_tasklet);
 }
 
 static irqreturn_t ceca_isr(int irq, void *dev_instance)
@@ -519,7 +519,10 @@ try_again:
 		if (ret == 0) {
 			CEC_ERR("TX FAIL_OTHER(timeout), pin_level: %s\n", cec_pin_level());
 			cec_log_tx_timeout(cec_sel);
+			/* cec_tx_mutex is held: pause interrupt work too */
+			tasklet_disable(&ceca_tasklet);
 			cec_hw_reset(cec_sel);
+			tasklet_enable(&ceca_tasklet);
 		}
 		ret = CEC_FAIL_OTHER;
 	} else {
@@ -862,6 +865,80 @@ static void cec_restore_pre_setting(void)
 }
 #endif
 
+/*
+ * Hold off transmits and CEC-A interrupt work while the controller is
+ * reset or initialized. Lock order: cec_ioctl_mutex, then cec_tx_mutex.
+ */
+static void cec_hw_lock(void)
+{
+	mutex_lock(&cec_dev->cec_tx_mutex);
+	tasklet_disable(&ceca_tasklet);
+}
+
+static void cec_hw_unlock(void)
+{
+	tasklet_enable(&ceca_tasklet);
+	mutex_unlock(&cec_dev->cec_tx_mutex);
+}
+
+/*
+ * CEC-A raises one rx interrupt per message and no other until the driver
+ * acks that message. If that interrupt is lost, the rx buffer stays full,
+ * the controller NACKs every broadcast on the bus, and no interrupt reports
+ * the state: rx data is held with no rx interrupt pending.
+ */
+static bool ceca_rx_stalled(void)
+{
+	return (read_ao(AO_CEC_INTR_MASKN) & AO_CEC_RX_INT) &&
+	       aocec_rd_reg(CEC_RX_NUM_MSG) &&
+	       !(ao_ceca_intr_stat() & AO_CEC_RX_INT);
+}
+
+/*
+ * Reset CEC-A with no transmit and no interrupt work in flight. Suspend
+ * blocks the reset under the same mutex, so a reset never undoes the
+ * address handoff to the firmware.
+ */
+static void ceca_reset(bool rx_stall)
+{
+	cec_hw_lock();
+	if (!ceca_reset_blocked &&
+	    cec_dev->cec_suspend == CEC_PW_POWER_ON &&
+	    (ceca_err_flag || (rx_stall && ceca_rx_stalled()))) {
+		CEC_ERR("ceca reset: err=%d rx_status=0x%x rx_count=0x%x\n",
+			ceca_err_flag, aocec_rd_reg(CEC_RX_MSG_STATUS),
+			aocec_rd_reg(CEC_RX_NUM_MSG));
+		ceca_err_flag = 0;
+		cec_hw_reset(CEC_A);
+	}
+	cec_hw_unlock();
+}
+
+/*
+ * A stall must hold for at least one task period before the reset. The
+ * check does not need a claimed logical address: the controller receives
+ * broadcasts and NACKs them during a stall without one.
+ */
+static void ceca_check(unsigned int cec_cfg)
+{
+	static unsigned long stalled_since;
+	static bool stalled_before;
+	bool stalled = (cec_cfg & CEC_FUNC_CFG_CEC_ON) &&
+		       cec_dev->cec_suspend == CEC_PW_POWER_ON &&
+		       ee_cec == CEC_A && cec_dev->cec_num == ENABLE_ONE_CEC &&
+		       ceca_rx_stalled();
+
+	if (stalled && !stalled_before)
+		stalled_since = jiffies;
+	stalled_before = stalled;
+	if (ceca_err_flag ||
+	    (stalled &&
+	     time_after_eq(jiffies, stalled_since + CEC_FRAME_DELAY))) {
+		ceca_reset(stalled);
+		stalled_before = false;
+	}
+}
+
 static void cec_task(struct work_struct *work)
 {
 	struct delayed_work *dwork = &cec_dev->cec_work;
@@ -892,8 +969,8 @@ static void cec_task(struct work_struct *work)
 #endif
 	}
 
-	if (ceca_err_flag && cec_dev->probe_finish)
-		cec_hw_reset(CEC_A);
+	if (cec_dev->probe_finish)
+		ceca_check(cec_cfg);
 
 	/*triger next process*/
 	queue_delayed_work(cec_dev->cec_thread, dwork, CEC_FRAME_DELAY);
@@ -1252,7 +1329,9 @@ static ssize_t fun_cfg_store(struct class *cla, struct class_attribute *attr,
 		cec_clear_all_logical_addr(ee_cec);/*cec_keep_reset();*/
 		cec_clear_saved_logic_addr();
 	} else {
+		cec_hw_lock();
 		cec_pre_init();
+		cec_hw_unlock();
 	}
 	return count;
 }
@@ -1858,7 +1937,9 @@ static long hdmitx_cec_ioctl(struct file *f,
 		tmp = (1 << HDMI_OPTION_ENABLE_CEC);
 		if (arg) {
 			cec_dev->hal_flag |= tmp;
+			cec_hw_lock();
 			cec_pre_init();
+			cec_hw_unlock();
 		} else {
 			cec_dev->hal_flag &= ~(tmp);
 			/*CEC_INFO("disable CEC\n");*/
@@ -1885,6 +1966,7 @@ static long hdmitx_cec_ioctl(struct file *f,
 		}
 
 		/* cec hw module reset */
+		cec_hw_lock();
 		if (cec_dev->cec_num > ENABLE_ONE_CEC) {
 			cec_dev->cec_info.addr_enable = 0;
 			cec_hw_reset(CEC_A);
@@ -1893,6 +1975,7 @@ static long hdmitx_cec_ioctl(struct file *f,
 			cec_dev->cec_info.addr_enable = 0;
 			cec_hw_reset(ee_cec);
 		}
+		cec_hw_unlock();
 
 		cec_dev->hal_flag |= (1 << HDMI_OPTION_SERVICE_FLAG);
 		break;
@@ -2712,6 +2795,8 @@ static int aml_cec_probe(struct platform_device *pdev)
 	init_completion(&cec_dev->rx_ok);
 	init_completion(&cec_dev->tx_ok);
 	mutex_init(&cec_dev->cec_tx_mutex);
+	/* before request_irq: the isr schedules this tasklet */
+	tasklet_init(&ceca_tasklet, ceca_tasklet_pro, (unsigned long)cec_dev);
 	mutex_init(&cec_dev->cec_ioctl_mutex);
 	mutex_init(&cec_dev->cec_uevent_mutex);
 	spin_lock_init(&cec_dev->cec_reg_lock);
@@ -3098,8 +3183,6 @@ static int aml_cec_probe(struct platform_device *pdev)
 	#endif
 	INIT_DELAYED_WORK(&cec_dev->cec_work, cec_task);
 	queue_delayed_work(cec_dev->cec_thread, &cec_dev->cec_work, 0);
-	tasklet_init(&ceca_tasklet, ceca_tasklet_pro,
-		     (unsigned long)cec_dev);
 #ifdef CONFIG_AMLOGIC_HDMITX
 	hdmitx_event_notifier_regist(&hdmitx_notifier_nb);
 #endif
@@ -3172,6 +3255,11 @@ static int aml_cec_remove(struct platform_device *pdev)
 		else
 			free_irq(cec_dev->irq_ceca, (void *)cec_dev);
 	}
+	/*
+	 * The tasklet uses last_cec_msg and queues cec_work. Drain the tasklet
+	 * after the irq stops and before those are freed.
+	 */
+	tasklet_kill(&ceca_tasklet);
 	kfree(last_cec_msg);
 #ifdef CEC_MAIL_BOX
 	if (cec_dev->cec_wakeup_wq) {
@@ -3225,6 +3313,9 @@ static int aml_cec_pm_prepare(struct device *dev)
 	//cec_dev->cec_suspend = CEC_DEEP_SUSPEND;
 	/* todo: when to notify uplayer that cec enter suspend */
 	/* cec_set_uevent(CEC_PWR_UEVENT, CEC_SUSPEND); */
+	mutex_lock(&cec_dev->cec_tx_mutex);
+	ceca_reset_blocked = true;
+	mutex_unlock(&cec_dev->cec_tx_mutex);
 	CEC_ERR("%s\n", __func__);
 	return 0;
 }
@@ -3251,6 +3342,9 @@ static void aml_cec_pm_complete(struct device *dev)
 		/* cec_set_uevent(CEC_PWR_UEVENT, CEC_WAKEUP_NORMAL); */
 	}
 #endif
+	mutex_lock(&cec_dev->cec_tx_mutex);
+	ceca_reset_blocked = false;
+	mutex_unlock(&cec_dev->cec_tx_mutex);
 	CEC_ERR("%s\n", __func__);
 }
 
