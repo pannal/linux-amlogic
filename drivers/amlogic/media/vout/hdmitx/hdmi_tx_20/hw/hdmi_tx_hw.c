@@ -2135,9 +2135,11 @@ void hdmitx_set_enc_hw(struct hdmitx_dev *hdev)
 		}
 	}
 	/* [ 3: 2] chroma_dnsmp. 0=use pixel 0; 1=use pixel 1; 2=use average. */
+	/*	   Pixel 0: HDMI 4:2:2 and 4:2:0 chroma is co-sited with the */
+	/*	   even pixel, the average would sit half a pixel right. */
 	/* [	5] hdmi_dith_md: random noise selector. */
 	hd_write_reg(P_VPU_HDMI_FMT_CTRL, (((TX_INPUT_COLOR_FORMAT ==
-			COLORSPACE_YUV420) ? 2 : 0)  << 0) | (2 << 2) |
+			COLORSPACE_YUV420) ? 2 : 0)  << 0) | (0 << 2) |
 				(0 << 4) | /* [4]dith_en: disable dithering */
 				(0	<< 5) |
 				(0 << 6)); /* [ 9: 6] hdmi_dith10_cntl. */
