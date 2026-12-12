@@ -3876,9 +3876,13 @@ static ssize_t show_hdmi_hdr_status(struct device *dev,
 			pos += snprintf(buf + pos, PAGE_SIZE, "HDR10-others");
 			return pos;
 		}
+		/*
+		 * BT2020-10 is an SDR transfer: when hdmitx_set_drm_pkt() reaches
+		 * hdr mode 4 it sends no DRM packet with BT.2020 AVI colorimetry,
+		 * so report SDR.
+		 */
 		if ((hdev->hdr_color_feature == C_BT2020) &&
-		    ((hdev->hdr_transfer_feature == T_BT2020_10) ||
-		    (hdev->hdr_transfer_feature == T_HLG))) {
+		    (hdev->hdr_transfer_feature == T_HLG)) {
 			pos += snprintf(buf + pos, PAGE_SIZE,
 				"HDR10-GAMMA_HLG");
 			return pos;
