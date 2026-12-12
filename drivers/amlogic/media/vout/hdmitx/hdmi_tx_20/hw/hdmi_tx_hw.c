@@ -2236,6 +2236,7 @@ static int hdmitx_set_dispmode(struct hdmitx_dev *hdev)
 	if (!hdmitx_edid_VIC_support(hdev->cur_video_param->VIC))
 		return -1;
 
+	hdmitx_lldv_vsif_reset();
 	hdev->cur_VIC = hdev->cur_video_param->VIC;
 
 	hdmitx_set_scdc(hdev);
@@ -2284,6 +2285,67 @@ enum hdmi_tf_type hdmitx_get_cur_hdr_st(void)
 	return type;
 }
 
+/* Opt-in (default off) for sinks set up manually for LLDV, such as older JVC
+ * projectors: source-led LLDV omits its Dolby VSIF when the AVI VIC alone can
+ * declare the timing, and 4K timings the sink lists as CTA VICs are declared in
+ * the AVI InfoFrame instead of an HDMI 1.4 VSIF, so SDR and LLDV carry the same
+ * timing declaration.  TV-led DV and all other VSIFs are untouched; DV state is
+ * still reported from the remembered LLDV packet.
+ *
+ * hdmi_tx_main.c sends DV/HDR VSIFs under edid_spinlock; the reset and the
+ * parameter handler take the same lock, and the handler changes the flag
+ * only while holding it.  The unlocked HDMI 1.4/ALLM VSIF path
+ * (hdmitx_set_datapacket) only clears lldv_vsif_suppressed and reads the
+ * flag once; a parameter change racing it can leave one stale or mixed
+ * declaration until the next VSIF write (an admin write racing an ALLM or
+ * 3D change).
+ */
+static bool lldv_vsif_suppress;
+static bool lldv_vsif_suppressed;
+static bool lldv_vsif_saved;
+static unsigned char lldv_vsif_db[0x1b];
+static unsigned char lldv_vsif_hb[3];
+
+/* HDMI_VIC 1..4 order (HDMI 1.4b 8.2.3.1) and rx_cap.vdb_hdmi14_4k bits. */
+static const unsigned int hdmi14_4k_vics[] = {
+	HDMI_3840x2160p30_16x9, HDMI_3840x2160p25_16x9,
+	HDMI_3840x2160p24_16x9, HDMI_4096x2160p24_256x135
+};
+
+static int hdmitx_hdmi14_4k_idx(unsigned int vic)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(hdmi14_4k_vics); i++)
+		if (vic == hdmi14_4k_vics[i])
+			return i;
+	return -1;
+}
+
+/* HDMI 2.x sink listing this CTA VIC in its Video Data Block. */
+static bool hdmitx_sink_takes_avi_4k_vic(struct hdmitx_dev *hdev, int idx)
+{
+	return idx >= 0 && hdev->rxcap.hf_ieeeoui == HF_IEEEOUI &&
+		(hdev->rxcap.vdb_hdmi14_4k & (1 << idx));
+}
+
+bool hdmitx_lldv_vsif_suppress_enabled(void)
+{
+	return READ_ONCE(lldv_vsif_suppress);
+}
+
+/* Plugout, suspend and modeset invalidate the remembered LLDV packet. */
+void hdmitx_lldv_vsif_reset(void)
+{
+	struct hdmitx_dev *hdev = get_hdmitx_device();
+	unsigned long flags;
+
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	lldv_vsif_suppressed = false;
+	lldv_vsif_saved = false;
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+}
+
 static bool hdmitx_vsif_en(void)
 {
 	if (!hdmitx_get_bit(HDMITX_DWC_FC_DATAUTO0, 3) ||
@@ -2305,8 +2367,13 @@ enum hdmi_tf_type hdmitx_get_cur_dv_st(void)
 	unsigned int size = hdmitx_rd_reg(HDMITX_DWC_FC_VSDSIZE);
 	unsigned int cs = hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF0) & 0x3;
 
-	if (!hdmitx_vsif_en())
+	if (!hdmitx_vsif_en()) {
+		if (lldv_vsif_suppressed && cs == 0x1)
+			type = HDMI_DV_VSIF_LL;
+		if (lldv_vsif_suppressed && cs == 0x0)
+			type = HDMI_DV_VSIF_STD;
 		return type;
+	}
 
 	ieee_code = GET_IEEEOUI();
 
@@ -2352,11 +2419,108 @@ bool hdmitx_hdr10p_en(void)
 		HDMI_HDR10P_TYPE;
 }
 
+static bool hdmitx_use_avi_4k_vic(unsigned char *DB, unsigned char *HB)
+{
+	struct hdmitx_dev *hdev = get_hdmitx_device();
+	unsigned int vic = hdev->cur_VIC;
+
+	if (!READ_ONCE(lldv_vsif_suppress))
+		return false;
+	/* A full modeset sends packets before cur_VIC is committed. */
+	if (vic == HDMI_Unknown && hdev->cur_video_param &&
+	    hdmitx_rd_reg(HDMITX_DWC_FC_AVIVID) == hdev->cur_video_param->VIC)
+		vic = hdev->cur_video_param->VIC;
+
+	if (!DB || !HB || HB[2] != 5 || DB[0] != 3 ||
+	    DB[1] != 12 || DB[2] != 0 || DB[3] != 0x20 ||
+	    !DB[4] || DB[4] > ARRAY_SIZE(hdmi14_4k_vics) ||
+	    vic != hdmi14_4k_vics[DB[4] - 1] ||
+	    !hdmitx_sink_takes_avi_4k_vic(hdev, DB[4] - 1))
+		return false;
+
+	/* The sink takes the CTA VIC; no legacy HDMI_VIC declaration. */
+	if (hdmitx_rd_reg(HDMITX_DWC_FC_AVIVID) != vic)
+		hdmitx_wr_reg(HDMITX_DWC_FC_AVIVID, vic);
+	hdmitx_set_packet(HDMI_PACKET_VEND, NULL, NULL);
+	return true;
+}
+
+static bool hdmitx_is_lldv_vsif(unsigned char *DB, unsigned char *HB)
+{
+	return DB && HB && HB[2] == 0x1b && DB[0] == 0x46 && DB[1] == 0xd0 &&
+		DB[2] == 0x00 && (DB[3] & 0x3) == 0x3;
+}
+
+/* Returns the CTA VIC the AVI InfoFrame can carry alone, else 0. */
+static unsigned int hdmitx_lldv_avi_vic(struct hdmitx_dev *hdev)
+{
+	unsigned int vic = hdev->cur_VIC;
+	int idx;
+
+	if (vic == HDMI_Unknown && hdev->cur_video_param)
+		vic = hdev->cur_video_param->VIC;
+	if (vic == HDMI_Unknown || vic >= HDMITX_VESA_OFFSET)
+		return 0;
+	vic &= HDMITX_VIC_MASK;
+	idx = hdmitx_hdmi14_4k_idx(vic);
+	if (idx < 0)
+		return vic;
+	/* Legacy 4K timings need HDMI_VIC unless the sink takes the CTA VIC. */
+	return hdmitx_sink_takes_avi_4k_vic(hdev, idx) ? vic : 0;
+}
+
+/* Under edid_spinlock: may source-led LLDV go without its Dolby VSIF? */
+bool hdmitx_lldv_vsif_omit(void)
+{
+	return lldv_vsif_suppress &&
+		hdmitx_lldv_avi_vic(get_hdmitx_device()) != 0;
+}
+
+static bool hdmitx_lldv_vsif_take(unsigned char *DB, unsigned char *HB)
+{
+	struct hdmitx_dev *hdev = get_hdmitx_device();
+	unsigned int vic;
+	int i;
+
+	if (!hdmitx_is_lldv_vsif(DB, HB)) {
+		lldv_vsif_suppressed = false;
+		return false;
+	}
+	memcpy(lldv_vsif_db, DB, sizeof(lldv_vsif_db));
+	memcpy(lldv_vsif_hb, HB, sizeof(lldv_vsif_hb));
+	lldv_vsif_saved = true;
+	vic = lldv_vsif_suppress ? hdmitx_lldv_avi_vic(hdev) : 0;
+	if (!vic) {
+		lldv_vsif_suppressed = false;
+		return false;
+	}
+	if (hdmitx_rd_reg(HDMITX_DWC_FC_AVIVID) != vic)
+		hdmitx_wr_reg(HDMITX_DWC_FC_AVIVID, vic);
+	/* Stop the auto-sent VSIF itself, not only this update. */
+	hdmitx_set_reg_bits(HDMITX_DWC_FC_DATAUTO0, 0, 3, 1);
+	hdmitx_wr_reg(HDMITX_DWC_FC_VSDSIZE, 0x0);
+	hdmitx_wr_reg(HDMITX_DWC_FC_VSDIEEEID0, 0x00);
+	hdmitx_wr_reg(HDMITX_DWC_FC_VSDIEEEID1, 0x00);
+	hdmitx_wr_reg(HDMITX_DWC_FC_VSDIEEEID2, 0x00);
+	for (i = 0; i < 24; i++)
+		hdmitx_wr_reg(HDMITX_DWC_FC_VSDPAYLOAD0 + i, 0x00);
+	if (!lldv_vsif_suppressed)
+		pr_info("hdmitx: LLDV Dolby VSIF suppressed, AVI VIC %u\n",
+			vic);
+	lldv_vsif_suppressed = true;
+	return true;
+}
+
 static void hdmitx_set_packet(int type, unsigned char *DB, unsigned char *HB)
 {
 	int i;
 	int pkt_data_len = 0;
 	unsigned int ieee_code = 0;
+
+	if (type == HDMI_PACKET_VEND && hdmitx_use_avi_4k_vic(DB, HB))
+		return;
+	if (type == HDMI_PACKET_VEND && hdmitx_lldv_vsif_take(DB, HB))
+		return;
 
 	switch (type) {
 	case HDMI_PACKET_AVI:
@@ -2456,6 +2620,7 @@ static void hdmitx_disable_packet(int type)
 	case HDMI_PACKET_AVI:
 		break;
 	case HDMI_PACKET_VEND:
+		lldv_vsif_suppressed = false;
 		/* disable VSI packet */
 		hdmitx_set_reg_bits(HDMITX_DWC_FC_DATAUTO0, 0, 3, 1);
 		hdmitx_wr_reg(HDMITX_DWC_FC_DATAUTO1, 0);
@@ -2477,6 +2642,12 @@ static void hdmitx_set_datapacket(int type, unsigned char *DB,
 	unsigned char *HB)
 {
 	int i;
+
+	if (type == HDMI_PACKET_VEND)
+		lldv_vsif_suppressed = false;
+	if (type == HDMI_PACKET_VEND && hdmitx_use_avi_4k_vic(DB, HB))
+		return;
+
 #if 0
 	pr_info("HB: %02x %02x %02x\nDB:", HB[0], HB[1], HB[2]);
 	for (i = 0; (i < 24) && (i < HB[2]); i++)
@@ -2490,6 +2661,10 @@ static void hdmitx_set_datapacket(int type, unsigned char *DB,
 			hdmitx_wr_reg(HDMITX_DWC_FC_VSDSIZE, 0x0);
 			return;
 		}
+		/* HDMI_VIC declaration: AVI VIC must be 0 (stock behaviour). */
+		if (HB[2] >= 5 && DB[0] == 0x03 &&
+		    DB[1] == 0x0c && DB[2] == 0x00 && DB[3] == 0x20)
+			hdmitx_wr_reg(HDMITX_DWC_FC_AVIVID, 0);
 		hdmitx_wr_reg(HDMITX_DWC_FC_VSDSIZE, HB[2]);
 		hdmitx_wr_reg(HDMITX_DWC_FC_VSDIEEEID0, DB[0]);
 		hdmitx_wr_reg(HDMITX_DWC_FC_VSDIEEEID1, DB[1]);
@@ -2507,6 +2682,75 @@ static void hdmitx_set_datapacket(int type, unsigned char *DB,
 	}
 }
 
+
+/* Re-declare an HDMI 1.4 4K timing under the current policy. */
+static void hdmitx_hdmi14_4k_redeclare(struct hdmitx_dev *hdev)
+{
+	unsigned char HB[3] = {0x81, 0x01, 5};
+	unsigned char DB[27] = {0x03, 0x0c, 0x00, 0x20};
+	int idx = hdmitx_hdmi14_4k_idx(hdev->cur_VIC);
+
+	if (idx < 0 || lldv_vsif_suppressed)
+		return;
+	/* Only the plain HDMI_VIC VSIF or the AVI VIC that replaced it. */
+	if (hdmitx_vsif_en() ?
+	    (GET_IEEEOUI() != HDMI_IEEEOUI ||
+	     hdmitx_rd_reg(HDMITX_DWC_FC_VSDSIZE) != 5 ||
+	     hdmitx_rd_reg(HDMITX_DWC_FC_VSDPAYLOAD0) != 0x20) :
+	    hdmitx_rd_reg(HDMITX_DWC_FC_AVIVID) != hdev->cur_VIC)
+		return;
+	DB[4] = idx + 1;
+	hdmitx_set_datapacket(HDMI_PACKET_VEND, DB, HB);
+}
+
+/* A runtime change re-applies the active LLDV packet and an HDMI 1.4 4K
+ * declaration under the new policy.  A ver0 (HDMI 1.4 VSIF) DV sink picks
+ * up the new LLDV signalling at its next DV packet update or modeset.
+ */
+static int lldv_vsif_suppress_set(const char *val,
+	const struct kernel_param *kp)
+{
+	struct hdmitx_dev *hdev = get_hdmitx_device();
+	unsigned long flags;
+	bool new;
+	int ret = strtobool(val ? val : "1", &new);
+
+	if (ret)
+		return ret;
+	/* A boot parameter is parsed before probe initializes the lock. */
+	if (hdev->hdmi_init != 1) {
+		WRITE_ONCE(lldv_vsif_suppress, new);
+		return 0;
+	}
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	if (new == lldv_vsif_suppress) {
+		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+		return 0;
+	}
+	WRITE_ONCE(lldv_vsif_suppress, new);
+	/* ready is cleared for suspend and modeset; never touch idle HW. */
+	if (hdev->hpd_state && hdev->ready) {
+		if (lldv_vsif_saved &&
+		    (lldv_vsif_suppressed ||
+		     (hdmitx_vsif_en() && GET_IEEEOUI() == DOVI_IEEEOUI &&
+		      hdmitx_rd_reg(HDMITX_DWC_FC_VSDSIZE) == 0x1b &&
+		      (hdmitx_rd_reg(HDMITX_DWC_FC_VSDPAYLOAD0) & 0x3) == 0x3)))
+			hdmitx_set_packet(HDMI_PACKET_VEND, lldv_vsif_db,
+				lldv_vsif_hb);
+		hdmitx_hdmi14_4k_redeclare(hdev);
+	}
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	return 0;
+}
+
+static const struct kernel_param_ops lldv_vsif_suppress_ops = {
+	.set = lldv_vsif_suppress_set,
+	.get = param_get_bool,
+};
+module_param_cb(lldv_vsif_suppress, &lldv_vsif_suppress_ops,
+	&lldv_vsif_suppress, 0644);
+MODULE_PARM_DESC(lldv_vsif_suppress,
+	"Omit source-led LLDV Dolby VSIF and declare listed 4K VICs in AVI (default 0)");
 
 static void hdmitx_setaudioinfoframe(unsigned char *AUD_DB,
 	unsigned char *CHAN_STAT_BUF)
@@ -2980,6 +3224,8 @@ static int hdmitx_cntl(struct hdmitx_dev *hdev, unsigned int cmd,
 	} else if (cmd == HDMITX_EARLY_SUSPEND_RESUME_CNTL) {
 		if (argv == HDMITX_EARLY_SUSPEND) {
 			unsigned int pll_cntl = P_HHI_HDMI_PLL_CNTL;
+
+			hdmitx_lldv_vsif_reset();
 
 			/* RESET set as 1, delay 50us, Enable set as 0 */
 			/* G12A reset/enable bit position is different */
@@ -4208,6 +4454,7 @@ static int hdmitx_cntl_config(struct hdmitx_dev *hdev, unsigned int cmd,
 		hdmitx_set_video_mute(hdev, argv);
 		break;
 	case CONF_CLR_AVI_PACKET:
+		hdmitx_lldv_vsif_reset();
 		hdmitx_wr_reg(HDMITX_DWC_FC_AVIVID, 0);
 		if (hdmitx_rd_reg(HDMITX_DWC_FC_VSDPAYLOAD0) == 0x20)
 			hdmitx_wr_reg(HDMITX_DWC_FC_VSDPAYLOAD1, 0);
