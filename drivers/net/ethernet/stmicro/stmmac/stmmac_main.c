@@ -123,6 +123,9 @@ module_param(chain_mode, int, S_IRUGO);
 MODULE_PARM_DESC(chain_mode, "To use chain instead of ring mode");
 
 static irqreturn_t stmmac_interrupt(int irq, void *dev_id);
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+static void stmmac_set_rx_mode(struct net_device *dev);
+#endif
 
 #ifdef CONFIG_DEBUG_FS
 static int stmmac_init_fs(struct net_device *dev);
@@ -1030,6 +1033,7 @@ static int stmmac_init_rx_buffers(struct stmmac_priv *priv, struct dma_desc *p,
 	if (dma_mapping_error(priv->device, priv->rx_skbuff_dma[i])) {
 		pr_err("%s: DMA mapping error\n", __func__);
 		dev_kfree_skb_any(skb);
+		priv->rx_skbuff[i] = NULL;
 		return -EINVAL;
 	}
 
@@ -1214,24 +1218,24 @@ static int alloc_dma_desc_resources(struct stmmac_priv *priv)
 {
 	int ret = -ENOMEM;
 
-	priv->rx_skbuff_dma = kmalloc_array(DMA_RX_SIZE, sizeof(dma_addr_t),
-					    GFP_KERNEL);
+	priv->rx_skbuff_dma = kcalloc(DMA_RX_SIZE, sizeof(dma_addr_t),
+				      GFP_KERNEL);
 	if (!priv->rx_skbuff_dma)
 		return -ENOMEM;
 
-	priv->rx_skbuff = kmalloc_array(DMA_RX_SIZE, sizeof(struct sk_buff *),
-					GFP_KERNEL);
+	priv->rx_skbuff = kcalloc(DMA_RX_SIZE, sizeof(struct sk_buff *),
+				  GFP_KERNEL);
 	if (!priv->rx_skbuff)
 		goto err_rx_skbuff;
 
-	priv->tx_skbuff_dma = kmalloc_array(DMA_TX_SIZE,
-					    sizeof(*priv->tx_skbuff_dma),
-					    GFP_KERNEL);
+	priv->tx_skbuff_dma = kcalloc(DMA_TX_SIZE,
+				      sizeof(*priv->tx_skbuff_dma),
+				      GFP_KERNEL);
 	if (!priv->tx_skbuff_dma)
 		goto err_tx_skbuff_dma;
 
-	priv->tx_skbuff = kmalloc_array(DMA_TX_SIZE, sizeof(struct sk_buff *),
-					GFP_KERNEL);
+	priv->tx_skbuff = kcalloc(DMA_TX_SIZE, sizeof(struct sk_buff *),
+				  GFP_KERNEL);
 	if (!priv->tx_skbuff)
 		goto err_tx_skbuff;
 
@@ -1889,6 +1893,13 @@ static int stmmac_open(struct net_device *dev)
 		}
 	}
 
+	if (priv->plat->calibration_init) {
+		ret = priv->plat->calibration_init(priv->plat->bsp_priv,
+						 priv->phydev);
+		if (ret)
+			goto dma_desc_error;
+	}
+
 	/* Extra statistics */
 	memset(&priv->xstats, 0, sizeof(struct stmmac_extra_stats));
 	priv->xstats.threshold = tc;
@@ -1926,7 +1937,7 @@ static int stmmac_open(struct net_device *dev)
 	if (unlikely(ret < 0)) {
 		pr_err("%s: ERROR: allocating the IRQ %d (error: %d)\n",
 		       __func__, dev->irq, ret);
-		goto init_error;
+		goto irq_error;
 	}
 
 	/* Request the Wake IRQ in case of another line is used for WoL */
@@ -1956,6 +1967,17 @@ static int stmmac_open(struct net_device *dev)
 #ifdef TX_MONITOR
 	queue_delayed_work(moniter_tx_wq, &moniter_tx_worker, HZ);
 #endif
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	if (priv->plat->calibration_init) {
+		/* hw_setup() reset the MAC filters; a quiet reopen bypasses
+		 * dev_open(), which would otherwise replay them.
+		 */
+		netif_addr_lock_bh(dev);
+		stmmac_set_rx_mode(dev);
+		netif_addr_unlock_bh(dev);
+	}
+	priv->calibration_open = true;
+#endif
 	return 0;
 
 lpiirq_error:
@@ -1963,12 +1985,30 @@ lpiirq_error:
 		free_irq(priv->wol_irq, dev);
 wolirq_error:
 	free_irq(dev->irq, dev);
+irq_error:
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	/* Resume can retry a failed open repeatedly; undo hw_setup() each time. */
+	if (priv->plat->calibration_init) {
+		del_timer_sync(&priv->txtimer);
+		priv->hw->dma->stop_tx(priv->ioaddr);
+		priv->hw->dma->stop_rx(priv->ioaddr);
+		stmmac_set_mac(priv->ioaddr, false);
+#ifdef CONFIG_DEBUG_FS
+		stmmac_exit_fs(dev);
+#endif
+		stmmac_release_ptp(priv);
+	}
+#endif
 
 init_error:
 	free_dma_desc_resources(priv);
 dma_desc_error:
 	if (priv->phydev)
 		phy_disconnect(priv->phydev);
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	if (priv->plat->calibration_init)
+		priv->phydev = NULL;
+#endif
 
 	return ret;
 }
@@ -1983,6 +2023,12 @@ static int stmmac_release(struct net_device *dev)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
 
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	/* A failed quiet reopen already released everything; don't tear down twice. */
+	if (priv->plat->calibration_init && !priv->calibration_open)
+		return 0;
+	priv->calibration_open = false;
+#endif
 	/* Stop and disconnect the PHY */
 	if (priv->phydev) {
 		phy_stop(priv->phydev);
@@ -3695,6 +3741,10 @@ int stmmac_suspend(struct device *dev)
 
 	if (!ndev || !netif_running(ndev))
 		return 0;
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	if (priv->plat->calibration_init && !priv->calibration_open)
+		return 0;
+#endif
 
 	if (priv->phydev)
 		phy_stop(priv->phydev);
@@ -3760,6 +3810,11 @@ int stmmac_resume(struct device *dev)
 
 	if (!netif_running(ndev))
 		return 0;
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	/* Nothing was suspended; the platform resume retries the reopen. */
+	if (priv->plat->calibration_init && !priv->calibration_open)
+		return 0;
+#endif
 
 	/* Power Down bit, into the PM register, is cleared
 	 * automatically as soon as a magic packet or a Wake-up frame
@@ -3824,6 +3879,22 @@ int stmmac_resume(struct device *dev)
 		phy_start(priv->phydev);
 
 #ifdef CONFIG_AMLOGIC_ETH_PRIVE
+	if (priv->plat->calibration_init) {
+		int ret;
+
+		/* Reopen quietly like the vendor path, but under RTNL so a timing
+		 * command cannot interleave; the interface stays administratively up.
+		 */
+		rtnl_lock();
+		/* The queue was just started; wait out any transmit in flight
+		 * before stmmac_release() frees the rings.
+		 */
+		netif_tx_disable(ndev);
+		stmmac_release(ndev);
+		ret = stmmac_open(ndev);
+		rtnl_unlock();
+		return ret;
+	}
 	stmmac_release(ndev);
 	stmmac_open(ndev);
 #endif
