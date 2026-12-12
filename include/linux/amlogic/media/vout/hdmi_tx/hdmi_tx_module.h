@@ -142,6 +142,8 @@ struct rx_cap {
 	unsigned int cnc3:1; /* Game */
 	unsigned int mdelta:1;
 	unsigned int fva:1;
+	/* VDB lists CTA VIC 95/94/93/98 (bits follow HDMI_VIC 1..4) */
+	unsigned int vdb_hdmi14_4k:4;
 	unsigned int hdmi2ver;
 	struct hdr_info hdr_info;
 	struct dv_info dv_info;
@@ -942,6 +944,9 @@ void update_current_para(struct hdmitx_dev *hdev);
 
 enum hdmi_tf_type hdmitx_get_cur_hdr_st(void);
 enum hdmi_tf_type hdmitx_get_cur_dv_st(void);
+bool hdmitx_lldv_vsif_suppress_enabled(void);
+bool hdmitx_lldv_vsif_omit(void);
+void hdmitx_lldv_vsif_reset(void);
 enum hdmi_tf_type hdmitx_get_cur_hdr10p_st(void);
 bool hdmitx_hdr_en(void);
 bool hdmitx_dv_en(void);
