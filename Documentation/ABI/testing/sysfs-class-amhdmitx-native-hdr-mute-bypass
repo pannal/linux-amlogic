@@ -1,0 +1,97 @@
+What:		/sys/class/amhdmitx/amhdmitx0/native_hdr_mute_bypass
+Date:		December 2026
+Description:
+		Experimental, G12B only (the node exists only there), default 0.
+		Read/write 0 or 1; other values return -EINVAL.
+
+		1 lets a plain HDR10 entry from an SDR endpoint (BT.709, or the
+		BT.2020 SDR output of am_vecm sdr_bt2020_out) skip the legacy
+		hdr_mute_frame AVMUTE and instead hold VENC black for the same
+		hdr_mute_frame frames (HDMI audio muted as before), and lets a
+		native HDR10 -> BT.2020 SDR exit change only the DRM packet. Only
+		packets amvecm tags as plain HDR10 on the G12B single-VD1,
+		follow-source, unforced VPP path qualify, and only while the HDMI
+		transport (VIC, timing, PHY, colour format/depth/range, attributes,
+		link and EDID generation) is unchanged since the last successful
+		modeset. Dolby Vision, HLG, HDR10+, CUVA, forced or converted
+		output and untracked register/debug writes use the legacy path.
+
+		Writing 0 stops new admissions, cancels a pending hdr_prearm and
+		forgets the SDR endpoint, so a later 1 needs a fresh SDR packet.
+		An admitted entry already in progress completes.
+
+		Packet provenance needs am_vecm. The node exists only in the
+		non-DRM hdmitx driver (not with CONFIG_DRM_MESON_HDMI); without
+		am_vecm it still accepts writes, but no packet qualifies and every
+		entry uses the legacy path. Untracked writes make the bypass
+		ineligible for
+		different lifetimes: AVI field writes (RGB/YCbCr indicator, Q, YQ)
+		until a modeset or refresh writes those fields again (a refresh
+		keeps a differing Q/YQ, so they stay untrusted), other untracked
+		control writes (rxsense handling, EMP) until the next successful
+		modeset, and debug register access until reboot.
+
+What:		/sys/class/amhdmitx/amhdmitx0/native_hdr_mute_bypass_state
+Date:		December 2026
+Description:
+		Read-only diagnostics for native_hdr_mute_bypass (G12B only), one
+		line of key=value pairs:
+		last_entry	bitmask of why the last HDR10 entry was not native
+				(bit 31 set once any entry was evaluated)
+		transport	bitmask of transport checks currently failing
+		endpoint	0 none, 1 SDR endpoint, 2 native HDR10
+		outstanding, legacy, owed
+				legacy HDR work dispatch bookkeeping
+		hdr_mode	last/current hdmitx HDR mode (4 = BT.2020 SDR)
+		dirty_pkts, sticky, permanent
+				untracked packet/control writes that make the
+				bypass ineligible (permanent until reboot)
+		bt2020_exits	native HDR10 -> BT.2020 SDR exits since boot
+		The format is for debugging and may change.
+
+What:		/sys/class/amhdmitx/amhdmitx0/hdr_prearm
+Date:		December 2026
+Description:
+		Experimental, G12B only. Write 1 when userspace is about to play
+		a plain HDR10 stream: if native_hdr_mute_bypass is 1 and the output
+		is idle in the BT.2020 SDR endpoint on an unchanged transport, the
+		DRM packet switches to PQ behind VENC black so the sink can change
+		EOTF before the first frame. Otherwise the write fails with
+		-EAGAIN and nothing changes. The first PQ packet from amvecm ends
+		the wait; video is shown hdr_mute_frame frames (max 3 s) after the
+		pre-arm. Without HDR video for 5 s, or on write 0, the output goes
+		back to BT.2020 SDR. Dolby Vision packets, a full modeset,
+		hotplug and early suspend cancel the pre-arm. HDR10+ video
+		sends its PQ packet first, so it gets the settle hold; an
+		HDR10+ VSIF without one only cancels a waiting pre-arm. During
+		the hold a packet that is not PQ (a mode change) ends it, so
+		stock handling applies.
+
+		Read: "state=S result=R settle_ms=N"
+		S: 0 idle, 1 waiting for the first PQ packet, 2 settling
+		R (last outcome): 0 none, 1 video shown, 2 other packet,
+		3 timeout, 4 cancel, 5 rejected, 6 SDR video, 7 entry hold done
+
+What:		/sys/class/amhdmitx/amhdmitx0/seamless_mode_refresh
+Date:		December 2026
+Description:
+		Default 0. Read/write a boolean. With 1, an "attr ... now" or mode
+		write that resolves to the transport of the last successful modeset
+		(same VIC, timing, fractional rate, PHY, requested and fitted colour
+		format/depth/range, no 3D, no hotplug, EDID, suspend or register
+		change since) refreshes the AVI/VSIF packets instead of a full
+		modeset, so the sink does not resync. The requested colour
+		format/depth is compared after the EDID colour and TMDS budget fit;
+		sspll is compared too. Dolby Vision keeps the DV driver's packets.
+		The refresh rewrites the AVI (keeping its IT content, quantisation
+		range and content type bits) and the VSIF; the DRM packet and its
+		enable are left alone. A refresh still forgets the native HDR
+		endpoint, so the next HDR10 entry uses the legacy path until a new
+		SDR packet re-establishes it.
+
+What:		/sys/class/amhdmitx/amhdmitx0/seamless_mode_refresh_state
+Date:		December 2026
+Description:
+		Read-only: "last_mismatch=0x%x refreshes=%u modesets=%u valid=%d".
+		last_mismatch is the bitmask of checks that forced the last full
+		modeset (0 when it was a refresh). For debugging; may change.
