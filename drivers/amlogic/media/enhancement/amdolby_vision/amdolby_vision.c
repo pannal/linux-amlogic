@@ -102,7 +102,7 @@ static char dv_new_comp[DV5_COMP_CAPACITY];
 static int dv_new_md_size;
 static int dv_new_comp_size;
 static bool dv_new_parser_ready;
-static char dv_new_cp_md[DV5_MD_CAPACITY];
+static char dv_cp_md[DV5_MD_CAPACITY];
 static bool dv_new_runtime_failed;
 static u32 dv_display_size;
 static struct dv5_vsif_parameter_s dv_pending_vsif, dv_applied_vsif;
@@ -7162,113 +7162,6 @@ static int dv_parse_metadata_internal(struct vframe_s *vf,
 		dolby_vision_target_max[FORMAT_DOVI][FORMAT_DOVI] = 10000;
 	}
 
-	/* DV-LL (Player-Led) pre-processing: ensure per-frame metadata
-	 * levels are properly formatted before control_path processes them.
-	 * Clamps L1 min_pq to at least 17 and filters levels for SDR output
-	 * based on source luminance. Without this, control_path may produce
-	 * static output, losing HDR10+ per-scene dynamic tonemapping.
-	 * xbmc_dv_sdr_keep_ext disables the SDR-output filtering (in_scope)
-	 * so ->SDR keeps every level like other targets do - Player-Led /
-	 * VS10-Only is the path SDR-display users actually run (is_dv_ll()
-	 * is true whenever the DV type is not Display-Led), so the strip
-	 * bypass below never fires for them; this is their equivalent. */
-	if (!use_new && (xbmc_dv_vp == 0) &&
-	    ((src_format == FORMAT_DOVI) || (src_format == FORMAT_DOVI_LL)) &&
-	    is_dv_ll()) {
-		unsigned char *temp_index = md_buf[current_id] + ETSI_META_OFFSET;
-		unsigned char *md_index = md_buf[current_id] + ETSI_META_OFFSET;
-		unsigned char *md_end_index = md_buf[current_id] + total_md_size;
-		size_t remaining_input = total_md_size - ETSI_META_OFFSET;
-		size_t remaining_space = total_md_size - ETSI_META_OFFSET;
-		uint8_t num_levels = 0;
-		const bool in_scope = (dst_format == FORMAT_SDR) &&
-				      !xbmc_dv_sdr_keep_ext;
-
-		while ((md_index < md_end_index) &&
-		       (remaining_input >= 5) &&
-		       (remaining_space >= 5)) {
-			size_t level_size = be32_to_cpup(
-				(__be32 *)md_index);
-			uint8_t level = md_index[4];
-
-			level_size += 5;
-			if (level_size > remaining_space ||
-			    level_size > remaining_input) {
-				pr_err("source_meta_dtm - invalid metadata\n");
-				break;
-			}
-			if ((level == 1) &&
-			    (((temp_index[5] << 8) | temp_index[6]) < 17) &&
-			    !in_scope) {
-				temp_index[5] = 0x00;
-				temp_index[6] = 0x11;
-				memcpy(md_index, temp_index, level_size);
-				temp_index += level_size;
-				remaining_space -= level_size;
-				num_levels++;
-			} else if ((level >= 1) && !in_scope) {
-				temp_index += level_size;
-				remaining_space -= level_size;
-				num_levels++;
-			} else if ((level == 1) && in_scope &&
-				   ((((md_buf[current_id][66] << 8) |
-				      md_buf[current_id][67]) > 3079) ||
-				    (((temp_index[7] << 8) |
-				      temp_index[8]) >
-				     ((md_buf[current_id][66] << 8) |
-				      md_buf[current_id][67])))) {
-				if (((temp_index[5] << 8) |
-				     temp_index[6]) < 17) {
-					temp_index[5] = 0x00;
-					temp_index[6] = 0x11;
-					memcpy(md_index, temp_index,
-					       level_size);
-				}
-				temp_index += level_size;
-				remaining_space -= level_size;
-				num_levels++;
-			}
-			md_index += level_size;
-			remaining_input -= level_size;
-		}
-		md_buf[current_id][ETSI_META_OFFSET-1] = num_levels;
-	}
-
-	/* VS10 DV→SDR: clear extension block count so the DV engine uses
-	 * default tone mapping instead of being influenced by source L1/L2
-	 * metadata, which can cause incorrect brightness in SDR output.
-	 * xbmc_dv_sdr_keep_ext bypasses the strip so the library sees the
-	 * per-shot L1 anchors and the colorist's 100-nit L2 trims. */
-	if (!xbmc_dv_sdr_keep_ext && (xbmc_dv_vp == 0) &&
-	    ((src_format == FORMAT_DOVI) || (src_format == FORMAT_DOVI_LL)) &&
-	    (dst_format == FORMAT_SDR) && !is_dv_ll())
-		md_buf[current_id][ETSI_META_OFFSET-1] = 0x00;
-
-	/* VS10 DV->SDR brightness boost: cap source_max_pq in the base DM
-	 * data (bytes 66/67, survives the L1/L2 strip above) so the DV
-	 * library assumes a dimmer source and lifts the SDR output. Auto
-	 * uses the stream's L6 MaxCLL (parsed and written by Kodi). */
-	if (xbmc_dv_sdr_src_max_nits && (xbmc_dv_vp == 0) &&
-	    ((src_format == FORMAT_DOVI) || (src_format == FORMAT_DOVI_LL)) &&
-	    (dst_format == FORMAT_SDR) && (total_md_size > 67)) {
-		/* many RPUs carry no L6 block (e.g. Nosferatu 2024: L6 absent,
-		 * BL SEI CLL 212) - fall back to the BL's HDR10 SEI CLL like
-		 * the HDMI packet code does */
-		u32 boost_nits = sdr_src_boost_nits(xbmc_dv_md_level_6_max_cll ?
-			xbmc_dv_md_level_6_max_cll : xbmc_dv_hdr10_max_cll);
-
-		if (boost_nits) {
-			u16 cap_pq = sdr_src_nits_to_pq12(boost_nits);
-			u16 src_max_pq = (md_buf[current_id][66] << 8) |
-					 md_buf[current_id][67];
-
-			if (src_max_pq > cap_pq) {
-				md_buf[current_id][66] = cap_pq >> 8;
-				md_buf[current_id][67] = cap_pq & 0xff;
-			}
-		}
-	}
-
 	if (debug_dolby & 0x400)
 		do_gettimeofday(&start);
 
@@ -7372,24 +7265,6 @@ static int dv_parse_metadata_internal(struct vframe_s *vf,
 		if (graphics_trace_cp)
 			dv_graphics_probe_metadata("post", graphics_trace_cp,
 				use_new, backend_epoch, flag);
-
-		if (debug_dolby & 4) {
-			u16 src_L1_min = (md_buf[current_id][ETSI_META_OFFSET + 5] << 4) |
-					 (md_buf[current_id][ETSI_META_OFFSET + 6] >> 4);
-			u16 src_L1_max = ((md_buf[current_id][ETSI_META_OFFSET + 6] & 0xF) << 8) |
-					  md_buf[current_id][ETSI_META_OFFSET + 7];
-			u16 src_L1_avg = (md_buf[current_id][ETSI_META_OFFSET + 8] << 4) |
-					 (md_buf[current_id][ETSI_META_OFFSET + 9] >> 4);
-			pr_info("DOLBY: cp flag=%d ll=%d src_fmt=%d dst_fmt=%d "
-				"L1[min=%u,max=%u,avg=%u] ext_md_mask=0x%x "
-				"L2[avail=%d,tmax_h=%u,tmax_l=%u]\n",
-				flag, is_dv_ll(), src_format, dst_format,
-				src_L1_min, src_L1_max, src_L1_avg,
-				new_dovi_setting.ext_md.avail_level_mask,
-				(new_dovi_setting.ext_md.avail_level_mask & EXT_MD_LEVEL_2) ? 1 : 0,
-				new_dovi_setting.ext_md.level_2.target_max_pq_h,
-				new_dovi_setting.ext_md.level_2.target_max_pq_l);
-		}
 	}
 
 	if (debug_dolby & 0x400) {

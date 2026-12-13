@@ -26,6 +26,7 @@ def function(name):
         end+=1
     return driver[start:end]+'\n'
 globals_=driver[driver.index('DEFINE_SPINLOCK(dovi_lock);'):driver.index('static void dv_legacy_release(void);')]
+boost=driver[driver.index('static const u16 nits_to_pq12_tbl'):driver.index('static unsigned int dolby_vision_graphic_min')]
 helpers=(p/'dv_backend.h').read_text()
 format_helpers=driver[driver.index('#define LEVEL_3_LENGTH'):driver.index('static void trace_live_frame_l5(')]
 start=driver.index('static inline int prepare_dv_meta'); brace=driver.index('{',start);end=brace+1;depth=1
@@ -94,6 +95,15 @@ static struct hdr10_parameter hdr10_param;
 static char old_comp[32784],old_md[4096];
 static char *comp_buf[]={old_comp},*md_buf[]={old_md};static int current_id;
 static unsigned int xbmc_dv_vp;
+static u32 xbmc_dv_sdr_keep_ext=1,xbmc_dv_sdr_src_max_nits;
+static u16 xbmc_dv_md_level_6_max_cll,xbmc_dv_hdr10_max_cll;
+static bool host_ll;
+static bool is_dv_ll(void){return host_ll;}
+static u16 get_unaligned_be16(const void *v){const u8*p=v;return p[0]<<8|p[1];}
+static void put_unaligned_be16(u16 n,void *v){u8*p=v;p[0]=n>>8;p[1]=n;}
+static char cp_log[256];
+#undef pr_info
+#define pr_info(...) snprintf(cp_log,sizeof(cp_log),__VA_ARGS__)
 static struct vinfo_s host_vinfo={50,1,1920,1080};
 static struct vinfo_s *get_current_vinfo(void){return &host_vinfo;}
 static bool dolby_vision_on_in_uboot,dolby_vision_on,dolby_vision_wait_on,dolby_vision_wait_init;
@@ -280,6 +290,146 @@ static void add_block(struct md_packet *p, u8 level, size_t length, u8 tag)
  p->size += 5 + length;
 }
 
+static int run_sdr(bool newer, struct dovi_setting_s *s, int size)
+{
+ return dv_run_control_path(newer, FORMAT_DOVI, FORMAT_SDR,
+                            newer ? dv_new_comp : old_comp, 0,
+                            newer ? dv_new_md : old_md, size,
+                            0,12,0,0,0,0,0,0,1,&hdr10_param,s);
+}
+
+static void test_sdr_metadata(void)
+{
+ struct md_packet p = {.size = ETSI_META_OFFSET};
+ struct dovi_setting_s s = {0};
+ put_unaligned_be16(3300, p.data + 66);
+ add_block(&p, 2, 14, 11);
+ add_block(&p, 1, 6, 0);
+ u8 *l1 = p.data + p.size - 6;
+ put_unaligned_be16(17, l1);
+ put_unaligned_be16(3079, l1 + 2);
+ put_unaligned_be16(512, l1 + 4);
+ add_block(&p, 5, 8, 5);
+
+ debug_dolby = 4;
+ xbmc_dv_new_sdr_route = true;
+ assert(dv_new_route(FORMAT_DOVI, FORMAT_SDR, &host_vinfo));
+ for (int newer = 0; newer <= 1; newer++) {
+  if (newer)
+   assert(dv_prepare_new(&req, false, false));
+  char *source = newer ? dv_new_md : old_md;
+  if (newer)
+   dv_new_md_size = p.size;
+  memset(newer ? old_md : dv_new_md, 0, p.size);
+  memcpy(source, p.data, p.size);
+  xbmc_dv_sdr_keep_ext = 1;
+  xbmc_dv_sdr_src_max_nits = 1000;
+  assert(run_sdr(newer, &s, p.size) == 0);
+  assert(cp_seen_md != source && cp_seen_md_len == p.size);
+  assert(get_unaligned_be16(cp_seen_md + 66) == 3079);
+  assert(!memcmp(cp_seen_md + 68, p.data + 68, p.size - 68));
+  assert(strstr(cp_log, "L1[min=17,max=3079,avg=512]"));
+
+  xbmc_dv_sdr_keep_ext = 0;
+  xbmc_dv_sdr_src_max_nits = 1;
+  xbmc_dv_hdr10_max_cll = 500;
+  assert(run_sdr(newer, &s, p.size) == 0);
+  assert(get_unaligned_be16(cp_seen_md + 66) == 2771);
+  assert(cp_seen_md_len == ETSI_META_OFFSET && !cp_seen_md[70]);
+  assert(strstr(cp_log, "L1[unavailable]"));
+  xbmc_dv_md_level_6_max_cll = 800;
+  assert(run_sdr(newer, &s, p.size) == 0);
+  assert(get_unaligned_be16(cp_seen_md + 66) == 2979);
+  xbmc_dv_md_level_6_max_cll = xbmc_dv_hdr10_max_cll = 0;
+
+  /* Repeat from the same cache with Auto lacking CLL, then a high ceiling. */
+  if (newer)
+   assert(dv_prepare_new(NULL, false, true) && dv_new_md_size == p.size);
+  xbmc_dv_sdr_keep_ext = 1;
+  assert(run_sdr(newer, &s, p.size) == 0);
+  assert(cp_seen_md_len == p.size && !memcmp(cp_seen_md, p.data, p.size));
+  xbmc_dv_sdr_src_max_nits = 4000;
+  assert(run_sdr(newer, &s, p.size) == 0);
+  assert(!memcmp(cp_seen_md, p.data, p.size));
+  assert(!memcmp(source, p.data, p.size));
+  xbmc_dv_sdr_src_max_nits = 0;
+  assert(run_sdr(newer, &s, p.size) == 0);
+  assert(cp_seen_md_len == p.size && !memcmp(cp_seen_md, p.data, p.size));
+ }
+
+ /* A failed newer call must leave the legacy parser's distinct input intact. */
+ memcpy(old_md, p.data, p.size);
+ put_unaligned_be16(0, old_md + (l1 - p.data));
+ host_ll = true;
+ xbmc_dv_sdr_src_max_nits = 500;
+ xbmc_dv_sdr_keep_ext = 0;
+ cp_ret = -EINVAL;
+ assert(run_sdr(true, &s, p.size) == -EINVAL);
+ assert(cp_seen_md_len == ETSI_META_OFFSET && !cp_seen_md[70]);
+ assert(!memcmp(dv_new_md, p.data, p.size));
+ dv_retire_new();
+ cp_ret = 0;
+ assert(run_sdr(false, &s, p.size) == 0);
+ assert(cp_seen_md_len == ETSI_META_OFFSET + 11 && cp_seen_md[70] == 1);
+ assert(!memcmp(cp_seen_md + ETSI_META_OFFSET, l1 - 5, 11));
+ assert(strstr(cp_log, "L1[min=17,max=3079,avg=512]"));
+ assert(get_unaligned_be16(cp_seen_md + 66) == 2771);
+ assert(get_unaligned_be16(old_md + (l1 - p.data)) == 0);
+ assert(get_unaligned_be16(old_md + 66) == 3300 && old_md[70] == 3);
+
+ put_unaligned_be16(3079, old_md + 66);
+ assert(run_sdr(false, &s, p.size) == 0);
+ assert(cp_seen_md_len == ETSI_META_OFFSET && !cp_seen_md[70]);
+ put_unaligned_be16(3078, old_md + 66);
+ assert(run_sdr(false, &s, p.size) == 0);
+ assert(cp_seen_md_len == ETSI_META_OFFSET + 11 && cp_seen_md[75] == 1);
+ xbmc_dv_sdr_keep_ext = 1;
+ xbmc_dv_sdr_src_max_nits = 0;
+ assert(run_sdr(false, &s, p.size) == 0);
+ assert(cp_seen_md_len == p.size && cp_seen_md[70] == 3);
+ assert(get_unaligned_be16(cp_seen_md + (l1 - p.data)) == 17);
+ assert(!memcmp(cp_seen_md + p.size - 13, p.data + p.size - 13, 13));
+
+ /* Native legacy LL still clamps L1 without applying either SDR option. */
+ xbmc_dv_sdr_src_max_nits = 500;
+ xbmc_dv_sdr_keep_ext = 0;
+ assert(dv_run_control_path(false, FORMAT_DOVI, FORMAT_DOVI,
+                            old_comp, 0, old_md, p.size,
+                            0,12,0,0,0,0,0,0,1,&hdr10_param,&s) == 0);
+ assert(cp_seen_md_len == p.size && cp_seen_md[70] == 3);
+ assert(get_unaligned_be16(cp_seen_md + 66) == 3078);
+ assert(get_unaligned_be16(cp_seen_md + (l1 - p.data)) == 17);
+ xbmc_dv_vp = 1;
+ assert(run_sdr(false, &s, p.size) == 0);
+ assert(cp_seen_md == old_md && cp_seen_md_len == p.size);
+ xbmc_dv_vp = 0;
+ xbmc_dv_sdr_keep_ext = 1;
+ xbmc_dv_sdr_src_max_nits = 0;
+
+ /* A partial record cannot be clamped or logged as an L1. */
+ assert(run_sdr(false, &s, p.size - 1) == -EINVAL);
+ assert(strstr(cp_log, "L1[unavailable]"));
+ assert(run_sdr(false, &s, 70) == -EINVAL);
+ assert(run_sdr(false, &s, MD_BUF_SIZE + 1) == -EINVAL);
+ assert(!dv_cp_l1(p.data, ETSI_META_OFFSET + 4));
+ be32(old_md + (l1 - p.data) - 5, 4);
+ assert(run_sdr(false, &s, p.size) == -EINVAL);
+ host_ll = false;
+ assert(!dv_cp_l1((u8 *)old_md, p.size));
+ assert(!dv_cp_l1(p.data, l1 - p.data + 5));
+ assert(!dv_cp_l1(p.data, 70));
+ memcpy(old_md, p.data, p.size);
+ old_md[70] = 1;
+ assert(!dv_cp_l1((u8 *)old_md, p.size));
+ assert(dv_run_control_path(false, FORMAT_HDR10, FORMAT_SDR,
+                            old_comp, 0, (char *)p.data, p.size,
+                            0,12,0,0,0,0,0,0,1,&hdr10_param,&s) == 0);
+ assert(strstr(cp_log, "L1[unavailable]"));
+ debug_dolby = 0;
+ xbmc_dv_new_sdr_route = false;
+ assert(dv_prepare_new(&req, false, false));
+}
+
 enum packet_stage { SOURCE, STANDARD, LOW_LATENCY };
 static struct md_packet cmv4_packet(size_t first, size_t middle, enum packet_stage stage)
 {
@@ -329,7 +479,7 @@ static void test_cmv4_routes(void)
     * Neither path may rewrite the repeat frame's source. */
    s.use_ll_flag = 1;
    assert(run(true, &s) == 0);
-   assert(cp_seen_md == dv_new_cp_md && cp_seen_md_len == ll.size);
+   assert(cp_seen_md == dv_cp_md && cp_seen_md_len == ll.size);
    assert(!memcmp(cp_seen_md, ll.data, ll.size));
    assert(!memcmp(dv_new_md, source.data, source.size));
   }
@@ -341,7 +491,7 @@ static void test_cp(void){
  struct dovi_setting_s s={0},before; s.video_width=123;before=s;cp_ret=-EINVAL;
  assert(run(true,&s)==-EINVAL);assert(!memcmp(&s,&before,sizeof(s)));assert(old_reset_calls==1&&dv_context_new);
  cp_ret=0;assert(run(true,&s)==0);assert(s.video_width==4321&&cp_seen_md==dv_new_md&&cp_seen_comp==dv_new_comp&&cp_seen_md_len==71&&cp_seen_comp_len==3);
- s.use_ll_flag=1;assert(run(true,&s)==0);assert(cp_seen_md==dv_new_cp_md);s.use_ll_flag=0;
+ s.use_ll_flag=1;assert(run(true,&s)==0);assert(cp_seen_md==dv_cp_md);s.use_ll_flag=0;
  before=s;cp_ret=-EINVAL;assert(run(false,&s)==-EINVAL);assert(!memcmp(&s,&before,sizeof(s)));assert(new_reset_calls==1&&!dv_context_new&&!dv_new_parser_ready);
  cp_ret=0;assert(run(false,&s)==0);assert(cp_seen_md==old_md&&cp_seen_comp==old_comp);
  assert(dv_prepare_new(&req,false,false));s.use_ll_flag=1;dv_new_md_size=70;before=s;assert(run(true,&s)==-EINVAL);assert(!memcmp(&s,&before,sizeof(s)));dv_new_md_size=71;s.use_ll_flag=0;
@@ -363,14 +513,17 @@ static void test_quiescence(void){
  assert(!pthread_join(call,NULL)&&!pthread_join(unreg,NULL));assert(unreg_done&&!p_funcs_new&&!dv_new_backend_available&&!new_owner.refs&&!old_owner.refs&&!dv_new_legacy_ref&&!dv_context_new&&!dv_new_parser_ready);
  assert(unregister_dv_functions_multi()==0);metadata_parser=NULL;assert(unregister_dv_functions()==0);assert(!p_funcs_stb&&!module_installed&&!ko_info);
 }
-int main(void){setup();test_registration();test_routes();test_raw();test_ll();test_source_copy();test_cp();test_cmv4_routes();test_quiescence();puts("PASS: extracted routing/raw/LL/L5/CMv4 metadata, CP rollback, registration ownership and whole-transaction unregister quiescence");return 0;}
+int main(void){setup();test_registration();test_routes();test_raw();test_ll();test_source_copy();test_cp();test_cmv4_routes();test_sdr_metadata();test_quiescence();puts("PASS: extracted routing/raw/LL/L5/CMv4 metadata, SDR controls and L1 diagnostics, CP rollback, registration ownership and whole-transaction unregister quiescence");return 0;}
 '''
 observation=driver[driver.index('static DEFINE_SPINLOCK(dv_backend_lock);'):driver.index('EXPORT_SYMBOL(dolby_vision_backend_reset)')]
-combined=preamble+public+private+abi+area_request+globals_+observation+services+helpers+format_helpers+''.join(function(n) for n in ['register_dv_functions','unregister_dv_functions','register_dv_functions_multi','unregister_dv_functions_multi','dolby_vision_parse_metadata'])+tests
+combined=preamble+public+private+abi+area_request+globals_+observation+services+boost+helpers+format_helpers+''.join(function(n) for n in ['register_dv_functions','unregister_dv_functions','register_dv_functions_multi','unregister_dv_functions_multi','dolby_vision_parse_metadata'])+tests
 flags=['-std=gnu11','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-variable','-Wno-unused-parameter','-Wno-sign-compare','-Wno-unused-but-set-variable','-fsanitize=address,undefined','-fno-omit-frame-pointer','-pthread']
 variants=[('production',combined)]
 if a.negative_controls:
     mutations=[
+      ('ignored_new_sdr','if (READ_ONCE(xbmc_dv_vp) || !size)','if (use_new || READ_ONCE(xbmc_dv_vp) || !size)'),
+      ('misplaced_l1','memcpy(dst + used, block, len);','memcpy(dst + used, md + used, len);'),
+      ('wrong_l1_peak','get_unaligned_be16(payload + 2)','get_unaligned_be16(payload + 1)'),
       ('mixed_l8_passthrough','(level_8_size != level_size)','false'),
       ('lost_matching_l8','(level_8_size != level_size)','true'),
       ('lost_l11','(level > 8))','(level > 8 && level != 11))'),

@@ -266,6 +266,125 @@ static int dv_new_ll_metadata(const char *md, int size, char *out)
 	return used;
 }
 
+/* Bound each packed extension and require all three BE16 fields for L1. */
+static int dv_cp_block_size(const u8 *block, int remaining)
+{
+	u32 payload;
+
+	if (remaining < 5)
+		return -EINVAL;
+	payload = get_unaligned_be32(block);
+	if (payload > (u32)(remaining - 5) ||
+	    (block[4] == 1 && payload < sizeof(struct ext_level_1)))
+		return -EINVAL;
+	return payload + 5;
+}
+
+/* Legacy Player-Led control clamps the L1 minimum. With SDR per-frame
+ * metadata off, preserve its exception for a bright source or a scene
+ * exceeding the declared peak. Decide against the uncapped source.
+ */
+static int dv_legacy_ll_metadata(const u8 *md, int size, u8 *dst, bool filter)
+{
+	int pos = ETSI_META_OFFSET, used = ETSI_META_OFFSET;
+	unsigned int i, count = 0;
+	u16 peak = get_unaligned_be16(md + 66);
+
+	memcpy(dst, md, ETSI_META_OFFSET);
+	for (i = 0; i < md[ETSI_META_OFFSET - 1]; i++) {
+		const u8 *block = md + pos;
+		int len = dv_cp_block_size(block, size - pos);
+		u8 level;
+
+		if (len < 0)
+			return len;
+		pos += len;
+		level = block[4];
+		if (!level || (filter && level != 1))
+			continue;
+		if (filter && peak <= 3079 &&
+		    get_unaligned_be16(block + 7) <= peak)
+			continue;
+		memcpy(dst + used, block, len);
+		if (level == 1 && get_unaligned_be16(block + 5) < 17)
+			put_unaligned_be16(17, dst + used + 5);
+		used += len;
+		count++;
+	}
+	dst[ETSI_META_OFFSET - 1] = count;
+	return used;
+}
+
+/* dovi_lock serializes scratch use. Leave both parser caches intact for
+ * repeats, changes of SDR settings and fallback to the legacy provider.
+ */
+static int dv_cp_metadata(bool use_new, enum signal_format_enum out,
+			  bool ll, char **md, int size)
+{
+	bool legacy_ll = !use_new && is_dv_ll();
+	bool strip = out == FORMAT_SDR && !READ_ONCE(xbmc_dv_sdr_keep_ext);
+	u32 nits = 0;
+
+	if (size < 0 || size > (use_new ? DV5_MD_CAPACITY : MD_BUF_SIZE))
+		return -EINVAL;
+	if (use_new && out == FORMAT_DOVI && ll) {
+		size = dv_new_ll_metadata(*md, size, dv_cp_md);
+		*md = dv_cp_md;
+		return size;
+	}
+	if (READ_ONCE(xbmc_dv_vp) || !size)
+		return size;
+	/* Prefer L6 MaxCLL and fall back to the base layer's HDR10 SEI. */
+	if (out == FORMAT_SDR)
+		nits = sdr_src_boost_nits(xbmc_dv_md_level_6_max_cll ?
+			xbmc_dv_md_level_6_max_cll : xbmc_dv_hdr10_max_cll);
+	if (!legacy_ll && !strip && !nits)
+		return size;
+	if (size < ETSI_META_OFFSET)
+		return -EINVAL;
+
+	if (legacy_ll) {
+		size = dv_legacy_ll_metadata((const u8 *)*md, size,
+					     (u8 *)dv_cp_md, strip);
+		if (size < 0)
+			return size;
+	} else {
+		if (strip)
+			size = ETSI_META_OFFSET;
+		memcpy(dv_cp_md, *md, size);
+		if (strip)
+			dv_cp_md[ETSI_META_OFFSET - 1] = 0;
+	}
+	if (nits) {
+		u16 cap = sdr_src_nits_to_pq12(nits);
+
+		if (get_unaligned_be16(dv_cp_md + 66) > cap)
+			put_unaligned_be16(cap, dv_cp_md + 66);
+	}
+	*md = dv_cp_md;
+	return size;
+}
+
+static const u8 *dv_cp_l1(const u8 *md, int size)
+{
+	int pos = ETSI_META_OFFSET;
+	unsigned int i;
+
+	if (!md || size < ETSI_META_OFFSET)
+		return NULL;
+	for (i = 0; i < md[ETSI_META_OFFSET - 1]; i++) {
+		const u8 *block = md + pos;
+		int len = dv_cp_block_size(block, size - pos);
+
+		if (len < 0)
+			return NULL;
+		if (block[4] == 1)
+			return block + 5;
+		pos += len;
+	}
+	return NULL;
+}
+
 /* Processing context switches are serialized with parser callbacks and module
  * registration. The legacy pre-parser stays attached to its legacy owner;
  * it never supplies metadata to the newer CP. */
@@ -282,6 +401,8 @@ static int dv_run_control_path(bool use_new,
 	unsigned long flags;
 	int ret = -ENODEV;
 	bool changed;
+	bool trace = debug_dolby & 4;
+	char l1[48] = "unavailable";
 
 	spin_lock_irqsave(&dovi_lock, flags);
 	f = use_new ? p_funcs_new : p_funcs_stb;
@@ -309,13 +430,22 @@ static int dv_run_control_path(bool use_new,
 	dv_cp_candidate = *setting;
 	if (changed)
 		dv_cp_candidate.mode_changed = 1;
-	if (use_new && setting->use_ll_flag) {
-		md_size = dv_new_ll_metadata(md, md_size, dv_new_cp_md);
+	if (in == FORMAT_DOVI || in == FORMAT_DOVI_LL) {
+		md_size = dv_cp_metadata(use_new, out, setting->use_ll_flag,
+					 &md, md_size);
 		if (md_size < 0) {
 			ret = md_size;
 			goto put;
 		}
-		md = dv_new_cp_md;
+		if (trace) {
+			const u8 *payload = dv_cp_l1((const u8 *)md, md_size);
+
+			if (payload)
+				snprintf(l1, sizeof(l1), "min=%u,max=%u,avg=%u",
+					 get_unaligned_be16(payload),
+					 get_unaligned_be16(payload + 2),
+					 get_unaligned_be16(payload + 4));
+		}
 	}
 	ret = f->control_path(in, out, comp, comp_size, md, md_size, priority,
 		bitdepth, chroma, range, graphic_min, graphic_max, target_min,
@@ -326,5 +456,17 @@ put:
 	module_put(owner);
 unlock:
 	spin_unlock_irqrestore(&dovi_lock, flags);
+	if (trace) {
+		const struct ext_md_s *ext = &setting->ext_md;
+
+		pr_info("DOLBY: cp flag=%d ll=%d src_fmt=%d dst_fmt=%d "
+			"L1[%s] ext_md_mask=0x%x "
+			"L2[avail=%d,tmax_h=%u,tmax_l=%u]\n",
+			ret, is_dv_ll(), in, out, l1,
+			ret >= 0 ? ext->avail_level_mask : 0,
+			ret >= 0 && (ext->avail_level_mask & EXT_MD_LEVEL_2),
+			ret >= 0 ? ext->level_2.target_max_pq_h : 0,
+			ret >= 0 ? ext->level_2.target_max_pq_l : 0);
+	}
 	return ret;
 }
