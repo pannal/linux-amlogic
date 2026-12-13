@@ -143,6 +143,9 @@ static u32 cp_ack_magic,cp_ack_flags,cp_request[5];
 static bool cp_flip_preference;
 static unsigned cp_calls,cp_resets;
 static int fake_cp(struct m_dovi_setting_s *m) {
+ /* STB 2.6 interprets reserved[1..4] as L11 override data when word 0
+  * is set. Keep the override off for every graphics request and reset. */
+ assert(m->reserved[0] == 0);
  if (!m->num_input) {cp_resets++;return -1;}
  cp_calls++;
  memcpy(cp_request,m->reserved+DV_GFX_REQUEST_SLOT,sizeof(cp_request));
@@ -354,6 +357,15 @@ static void test_graphics_protocol(void) {
  assert(host_request.epoch==host_result.epoch && host_request.generation==host_result.generation &&
         host_request.enable==host_result.enable && host_request.retry==host_result.retry &&
         host_request.tracked==host_result.tracked);
+ /* Seed a stale L11 enable before retry, then disable graphics and reset. */
+ shim_m_setting.reserved[0]=1;
+ assert(call_cp(&s)==(0x10|0x20) && cp_request[4]);
+ host_graphics_desired=false;
+ cp_ack_flags=DV_GFX_ACK_FRESH|DV_GFX_ACK_GRAPHICS;
+ assert(call_cp(&s)==(0x10|0x20) && !cp_request[1] && cp_request[4]);
+ unsigned resets=cp_resets;
+ mp_release_adapter();
+ assert(cp_resets==resets+1);
  setup_graphics(&s);cp_flip_preference=true;assert(call_cp(&s)==(0x10|0x20));
  assert(!host_graphics_desired && host_result.enable && host_result_mode);
  /* No ACK, wrong magic, unknown bits, and absent graphics fail closed. */
@@ -462,7 +474,7 @@ static void test_cfi(void) {
 int main(void) {
  assert(dv_compat_shim_init()==0);assert(dv5_stack_chk_guard && !(dv5_stack_chk_guard&0xff));
  test_cp();test_mp();test_transitions();test_registration();test_graphics_protocol();test_graphics_registration();test_cfi();
- puts("PASS: CP error/output/range contracts, sleepable parser lifetime/attach/reset/length guards, transactional registration, strict CFI and fatal failure hooks; actual shim graphics capability/request/ACK/CONST/error contracts (driver services mocked)");
+ puts("PASS: CP error/output/range contracts, sleepable parser lifetime/attach/reset/length guards, transactional registration, strict CFI and fatal failure hooks; actual shim graphics capability/request/ACK/CONST/L11 isolation/error contracts (driver services mocked)");
  return 0;
 }
 '''
