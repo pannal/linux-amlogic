@@ -11,6 +11,8 @@
 
 #define DV_LUT_SAMPLES 512	/* each curve: 256 words, two 15-bit samples */
 
+#include "dv_source_transport.h"
+
 /*
  * The factors of a curve: 4096 is 1.0, but the libraries also write 4095 for
  * it, which costs a code because the chip cuts the product off.
@@ -44,16 +46,34 @@ static void dv_lib_lift_lut(u32 *tm_lut_i)
 }
 
 /*
- * What the cores do with display-led DV: the library's way, or the same with
- * its fixed code offset corrected.
+ * What the cores do with display-led DV: the library's way, the same
+ * with its fixed code offset corrected, or the film's own format.
  */
-enum dv_output { DV_OUT_LIB, DV_OUT_CORRECTED };
+enum dv_output { DV_OUT_LIB, DV_OUT_CORRECTED, DV_OUT_FILM };
 static enum dv_output dv_pending_output;	/* new_dovi_setting */
 static enum dv_output dv_cached_output;		/* dovi_setting */
 static enum dv_output dv_applied_output;	/* the cores */
 /* FLAG_DISABE_CORE_SETTING kept the cores as they were: dovi_setting holds
  * what they did not get, so the next update has to write everything. */
 static bool dv_cores_behind;
+
+/*
+ * Colour of the area without video, 8 bits each: black is 0 in IPT and, as in
+ * the film, 16 in YCC.
+ */
+#define VPP_POST_BLEND_BLEND_DUMMY_DATA 0x3968
+#define DV_BLACK_IPT 0x008080
+#define DV_BLACK_YCC 0x108080
+static u32 dv_pending_black = DV_BLACK_IPT;
+static u32 dv_applied_black = DV_BLACK_IPT;
+
+static void dv_apply_black(u32 black)
+{
+	if (black == dv_applied_black)
+		return;
+	VSYNC_WR_MPEG_REG(VPP_POST_BLEND_BLEND_DUMMY_DATA, black);
+	dv_applied_black = black;
+}
 
 /* Library registers behind the values patched into new_dovi_setting. */
 static bool dv_lib_patched;
@@ -89,6 +109,8 @@ static void dv_output_disabled(void)
 	dv_cores_behind = false;
 	dv_cached_output = DV_OUT_LIB;
 	dv_applied_output = DV_OUT_LIB;
+	WRITE_ONCE(xbmc_dv_source_applied, false);
+	dv_apply_black(DV_BLACK_IPT);
 }
 
 /*
@@ -107,14 +129,21 @@ static void dv_lib_straight_lut(struct dm_lut_ipcore *lut)
 	}
 }
 
-/* After the library filled the setting. */
-static void dv_lib_patch(struct dovi_setting_s *setting, bool newer,
-			 bool display_led, int flag)
+/*
+ * After the library filled the setting. film is the source metadata header when
+ * the output may carry the film's format, else NULL; lib is the library's.
+ * Returns true when the caller has to send the film's header.
+ */
+static bool dv_lib_patch(struct dovi_setting_s *setting, const u8 *film,
+			 const u8 *lib, bool newer, bool display_led, int flag)
 {
+	struct dm_reg_ipcore2 reg2 = setting->dm_reg2;
 	bool was_patched = dv_lib_patched;
+	s64 white = 0;
 
 	dv_lib_patched = display_led;
 	dv_pending_output = DV_OUT_LIB;
+	dv_pending_black = DV_BLACK_IPT;
 	dv_lib_reg1 = setting->dm_reg1;
 	dv_lib_reg2 = setting->dm_reg2;
 	dv_lib_reg3 = setting->dm_reg3;
@@ -143,7 +172,22 @@ static void dv_lib_patch(struct dovi_setting_s *setting, bool newer,
 		setting->dm_lut2 = dv_lib_lut2;
 	}
 	if (!display_led)
-		return;
+		return false;
+
+	if (film && dv_src_header_ok(film) &&
+	    dv_src_core2_matrices(&reg2, &setting->dm_reg3, film, lib, newer, &white)) {
+		setting->dm_reg2 = reg2;
+		setting->dm_reg1.frame_fmt1 = DV_SRC_FRAME_FMT1;
+		setting->dm_reg1.frame_fmt2 = DV_SRC_FRAME_FMT2;
+		setting->dm_reg1.frame_pixel_def = DV_SRC_PIXEL_DEF;
+		dv_src_core2_lut(&setting->dm_lut2, &dv_lib_lut2, white,
+				 get_unaligned_be32(film + DV_SRC_MD_OFFSET) >> 16,
+				 film[DV_SRC_MD_SPACE] == 2, newer);
+		if (film[DV_SRC_MD_SPACE] == 0)
+			dv_pending_black = DV_BLACK_YCC;
+		dv_pending_output = DV_OUT_FILM;
+		return true;
+	}
 
 	/*
 	 * Above black the output is 2-4 codes low in luma and off in chroma;
@@ -165,6 +209,7 @@ static void dv_lib_patch(struct dovi_setting_s *setting, bool newer,
 			setting->dm_reg3.ipt_off3 = 0x802;
 		}
 	}
+	return false;
 }
 
 #endif

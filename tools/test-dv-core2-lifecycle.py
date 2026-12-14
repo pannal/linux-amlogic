@@ -23,13 +23,22 @@ LIB_OUTPUT_SERVICES=r'''
 #define READ_ONCE(x) (x)
 #endif
 #define min_t(type,a,b) ((type)(a)<(type)(b)?(type)(a):(type)(b))
+#define max_t(type,a,b) ((type)(a)>(type)(b)?(type)(a):(type)(b))
+typedef int64_t s64;typedef int16_t s16;
+static s64 div64_s64(s64 a,s64 b){return a/b;}
+static u16 get_unaligned_be16(const void*v){const u8*p=(const u8*)v;return (u16)(p[0]<<8|p[1]);}
+static u32 get_unaligned_be32(const void*v){const u8*p=(const u8*)v;return (u32)get_unaligned_be16(p)<<16|get_unaligned_be16(p+2);}
+static u64 get_unaligned_be64(const void*v){const u8*p=(const u8*)v;return (u64)get_unaligned_be32(p)<<32|get_unaligned_be32(p+4);}
 static bool xbmc_dv_offset_fix=true;
+static bool xbmc_dv_source_applied,xbmc_dv_source_transport,xbmc_dv_source_native;
 '''
 
 def lib_output(directory):
     # Older drivers given with --source/--candidate do not have the file.
     path=directory/'dv_lib_output.h'
-    return LIB_OUTPUT_SERVICES+path.read_text() if path.exists() else ''
+    if not path.exists():return ''
+    include='#include "dv_source_transport.h"\n'
+    return LIB_OUTPUT_SERVICES+replace_once(path.read_text(),include,(directory/'dv_source_transport.h').read_text())
 
 PRE=r'''
 #include <cassert>
@@ -170,57 +179,60 @@ static void submit(unsigned flag){
  cp_accept(flag);begin();production_frame();
 }
 static int dm_writes(){int n=0;for(auto w:writes)if(w.address>=DOLBY_CORE2A_REG_START+6&&w.address<DOLBY_CORE2A_REG_START+30)++n;return n;}
-static void submit_output(const dm_lut_ipcore&lut,enum dv_output output,unsigned flag){
- pending(lut);dv_pending_output=output;submit(flag);
+static int black_writes(u32 value){int n=0;for(auto w:writes)if(w.address==VPP_POST_BLEND_BLEND_DUMMY_DATA){assert(w.value==value);++n;}return n;}
+static void submit_output(const dm_lut_ipcore&lut,enum dv_output output,u32 black,unsigned flag){
+ pending(lut);dv_pending_output=output;dv_pending_black=black;submit(flag);
  observing=false;assert(same(new_dovi_setting.dm_lut2,dovi_setting.dm_lut2));
- assert(dv_applied_output==output);
+ assert(dv_applied_output==output&&xbmc_dv_source_applied==(output==DV_OUT_FILM));
 }
 static int core3_dm_writes(){int n=0;for(auto w:writes)if(w.address>=DOLBY_CORE3_REG_START+6&&w.address<DOLBY_CORE3_REG_START+32)++n;return n;}
 // All registers and curves went out, and the published state is what they say.
-static void rewritten(const dm_lut_ipcore&lut,enum dv_output output){
+static void rewritten(const dm_lut_ipcore&lut,enum dv_output output,u32 black,int blacks){
  full_dma(lut);assert(dm_writes()==24);assert(core3_dm_writes()==26);assert(core1_calls==1&&core1_resets==1);
- assert(dv_applied_output==output);
+ assert(black_writes(black)==blacks&&dv_applied_output==output&&xbmc_dv_source_applied==(output==DV_OUT_FILM));
 }
-static void frame(const dm_lut_ipcore&lut,enum dv_output output,unsigned flag){
- pending(lut);dv_pending_output=output;core1_calls=core1_resets=0;submit(flag);observing=false;
+static void frame(const dm_lut_ipcore&lut,enum dv_output output,u32 black,unsigned flag){
+ pending(lut);dv_pending_output=output;dv_pending_black=black;core1_calls=core1_resets=0;submit(flag);observing=false;
 }
 // The cores keep the old output: nothing is written and nothing else is claimed.
-static void skipped_frame(const dm_lut_ipcore&lut,enum dv_output output,unsigned flag){
- const enum dv_output applied=dv_applied_output;
- dolby_vision_flags|=FLAG_DISABE_CORE_SETTING;frame(lut,output,flag);dolby_vision_flags&=~FLAG_DISABE_CORE_SETTING;
- assert(writes.empty());assert(dv_applied_output==applied);
+static void skipped_frame(const dm_lut_ipcore&lut,enum dv_output output,u32 black,unsigned flag){
+ const enum dv_output applied=dv_applied_output;const bool published=xbmc_dv_source_applied;
+ dolby_vision_flags|=FLAG_DISABE_CORE_SETTING;frame(lut,output,black,flag);dolby_vision_flags&=~FLAG_DISABE_CORE_SETTING;
+ assert(writes.empty());assert(dv_applied_output==applied&&xbmc_dv_source_applied==published);
 }
 static int skipped_changes(){
  const unsigned CONST_TC2=CP_FLAG_CONST_TC2|CP_FLAG_CHANGE_TC2;
  auto L=curve(1),F=curve(2),G=curve(3),invalid=curve(4);
  dovi_setting.dm_lut2=L;dovi_setting.dm_reg2.vdr_res=(1080U<<16)|1920;
- for(int i=0;i<3;++i)submit_output(L,DV_OUT_LIB,i?0:CP_FLAG_CHANGE_TC2);
- // To the corrected output, with another curve on the way; dovi_setting hides it from a diff.
- skipped_frame(F,DV_OUT_CORRECTED,0);skipped_frame(G,DV_OUT_CORRECTED,0);
- frame(G,DV_OUT_CORRECTED,0);rewritten(G,DV_OUT_CORRECTED);
- frame(G,DV_OUT_CORRECTED,0);assert(dma.empty()&&!core1_resets);
- // Back to the library while it keeps its last curve: that one, not the invalid one or the corrected one.
- skipped_frame(L,DV_OUT_LIB,CONST_TC2);skipped_frame(invalid,DV_OUT_LIB,0);
- frame(invalid,DV_OUT_LIB,0);rewritten(L,DV_OUT_LIB);
+ for(int i=0;i<3;++i)submit_output(L,DV_OUT_LIB,DV_BLACK_IPT,i?0:CP_FLAG_CHANGE_TC2);
+ // To the film's format, with another curve on the way; dovi_setting hides it from a diff.
+ skipped_frame(F,DV_OUT_FILM,DV_BLACK_YCC,0);skipped_frame(G,DV_OUT_FILM,DV_BLACK_YCC,0);assert(!xbmc_dv_source_applied);
+ frame(G,DV_OUT_FILM,DV_BLACK_YCC,0);rewritten(G,DV_OUT_FILM,DV_BLACK_YCC,1);
+ frame(G,DV_OUT_FILM,DV_BLACK_YCC,0);assert(dma.empty()&&!core1_resets&&!black_writes(0));
+ // Another film's black.
+ skipped_frame(G,DV_OUT_FILM,DV_BLACK_IPT,0);frame(G,DV_OUT_FILM,DV_BLACK_IPT,0);rewritten(G,DV_OUT_FILM,DV_BLACK_IPT,1);
+ // Back to the library while it keeps its last curve: that one, not the invalid one or the film's.
+ skipped_frame(L,DV_OUT_LIB,DV_BLACK_IPT,CONST_TC2);skipped_frame(invalid,DV_OUT_LIB,DV_BLACK_IPT,0);assert(xbmc_dv_source_applied);
+ frame(invalid,DV_OUT_LIB,DV_BLACK_IPT,0);rewritten(L,DV_OUT_LIB,DV_BLACK_IPT,0);
  // There and back: the cores never left, but the cache did.
- skipped_frame(F,DV_OUT_CORRECTED,CP_FLAG_CHANGE_TC2);skipped_frame(L,DV_OUT_LIB,0);
- frame(L,DV_OUT_LIB,0);rewritten(L,DV_OUT_LIB);
+ skipped_frame(F,DV_OUT_FILM,DV_BLACK_YCC,CP_FLAG_CHANGE_TC2);skipped_frame(L,DV_OUT_LIB,DV_BLACK_IPT,0);
+ frame(L,DV_OUT_LIB,DV_BLACK_IPT,0);rewritten(L,DV_OUT_LIB,DV_BLACK_IPT,0);
  // A core3-only update is the first one after the pause, without and with a new output.
- for(int fix=0;fix<2;++fix){
-  const auto&lut=fix?F:L;const enum dv_output output=fix?DV_OUT_CORRECTED:DV_OUT_LIB;
-  skipped_frame(lut,output,0);pending(lut);dv_pending_output=output;
+ for(int film=0;film<2;++film){
+  const auto&lut=film?F:L;const enum dv_output output=film?DV_OUT_FILM:DV_OUT_LIB;const u32 black=film?DV_BLACK_YCC:DV_BLACK_IPT;
+  skipped_frame(lut,output,black,0);pending(lut);dv_pending_output=output;dv_pending_black=black;
   writes.clear();dma.clear();core1_calls=core1_resets=0;apply_stb_core_settings(1,4,false,(3840U<<16)|2160,0);
-  rewritten(lut,output);memcpy(&dovi_setting,&new_dovi_setting,sizeof(dovi_setting));
+  rewritten(lut,output,black,film);memcpy(&dovi_setting,&new_dovi_setting,sizeof(dovi_setting));
  }
  // Off during the pause.
- skipped_frame(L,DV_OUT_LIB,CP_FLAG_CHANGE_TC2);writes.clear();
- enable_dolby_vision(0);assert(dv_applied_output==DV_OUT_LIB&&!dv_cores_behind);
+ skipped_frame(L,DV_OUT_LIB,DV_BLACK_IPT,CP_FLAG_CHANGE_TC2);writes.clear();
+ enable_dolby_vision(0);assert(dv_applied_output==DV_OUT_LIB&&!xbmc_dv_source_applied&&!dv_cores_behind&&black_writes(DV_BLACK_IPT)==1);
  puts("skipped core settings: nothing claimed, complete switch afterwards PASS");return 0;
 }
 static dm_lut_ipcore library_frame(const dm_lut_ipcore&lut,unsigned flag){
  // The control path: the library's registers back, its result, then the patch.
  pending(lut);dv_lib_restore(&new_dovi_setting);new_dovi_setting.dm_lut2=lut;
- dv_lib_patch(&new_dovi_setting,dv_pending_new,true,flag);const auto out=new_dovi_setting.dm_lut2;
+ dv_lib_patch(&new_dovi_setting,NULL,NULL,dv_pending_new,true,flag);const auto out=new_dovi_setting.dm_lut2;
  submit(flag);observing=false;assert(same(dovi_setting.dm_lut2,out));return out;
 }
 static u32 point(const u32*lut,int i){return lut[i/2]>>(i&1?15:0)&0x7fff;}
@@ -252,26 +264,28 @@ static int restarts(){
 // dv_lib_patch() hands over a valid graphics curve and changes it without any library flag.
 static int output_changes(){
  const unsigned CONST_TC2=CP_FLAG_CONST_TC2|CP_FLAG_CHANGE_TC2;
- auto L=curve(1),P=curve(2),Q=curve(3),invalid=curve(5);
+ auto L=curve(1),P=curve(2),Q=curve(3),F=curve(4),invalid=curve(5);
  dovi_setting.dm_lut2=L;dovi_setting.dm_reg2.vdr_res=(1080U<<16)|1920;
- submit_output(L,DV_OUT_LIB,CP_FLAG_CHANGE_TC2);submit_output(L,DV_OUT_LIB,0);
- submit_output(L,DV_OUT_LIB,0);assert(dma.empty());
+ submit_output(L,DV_OUT_LIB,DV_BLACK_IPT,CP_FLAG_CHANGE_TC2);submit_output(L,DV_OUT_LIB,DV_BLACK_IPT,0);
+ submit_output(L,DV_OUT_LIB,DV_BLACK_IPT,0);assert(dma.empty()&&!black_writes(0));
+ submit_output(P,DV_OUT_CORRECTED,DV_BLACK_IPT,0);full_dma(P);
+ submit_output(P,DV_OUT_CORRECTED,DV_BLACK_IPT,0);assert(dma.empty());
+ submit_output(Q,DV_OUT_CORRECTED,DV_BLACK_IPT,0);full_dma(Q);
+ submit_output(P,DV_OUT_CORRECTED,DV_BLACK_IPT,CONST_TC2);full_dma(P);assert(stb_core2_const_flag);
+ submit_output(P,DV_OUT_CORRECTED,DV_BLACK_IPT,0);submit_output(P,DV_OUT_CORRECTED,DV_BLACK_IPT,0);assert(dma.empty());
  // The same curve still goes out when the rest of the pipeline changes with it.
- submit_output(L,DV_OUT_CORRECTED,0);full_dma(L);
- submit_output(P,DV_OUT_CORRECTED,0);full_dma(P);
- submit_output(P,DV_OUT_CORRECTED,0);assert(dma.empty());
- submit_output(Q,DV_OUT_CORRECTED,0);full_dma(Q);
- submit_output(P,DV_OUT_CORRECTED,CONST_TC2);full_dma(P);assert(stb_core2_const_flag);
- submit_output(P,DV_OUT_CORRECTED,0);submit_output(P,DV_OUT_CORRECTED,0);assert(dma.empty());
- // Back to the library while it still keeps its last curve: not the patched one.
- submit_output(L,DV_OUT_LIB,0);full_dma(L);assert(same(dovi_setting.dm_lut2,L));
- submit_output(invalid,DV_OUT_LIB,0);assert(dma.empty()&&same(dovi_setting.dm_lut2,L));
+ submit_output(P,DV_OUT_FILM,DV_BLACK_YCC,0);full_dma(P);assert(black_writes(DV_BLACK_YCC)==1);
+ submit_output(F,DV_OUT_FILM,DV_BLACK_YCC,0);full_dma(F);assert(!black_writes(0));
+ // Back to the library while it still keeps its last curve: not the film's one.
+ assert(stb_core2_const_flag);
+ submit_output(L,DV_OUT_LIB,DV_BLACK_IPT,0);full_dma(L);assert(same(dovi_setting.dm_lut2,L));assert(black_writes(DV_BLACK_IPT)==1);
+ submit_output(invalid,DV_OUT_LIB,DV_BLACK_IPT,0);assert(dma.empty()&&same(dovi_setting.dm_lut2,L));
  // A core3-only update may not switch the output alone.
- pending(P);dv_pending_output=DV_OUT_CORRECTED;writes.clear();dma.clear();
- apply_stb_core_settings(1,4,false,(3840U<<16)|2160,0);full_dma(P);assert(dv_applied_output==DV_OUT_CORRECTED);
- memcpy(&dovi_setting,&new_dovi_setting,sizeof(dovi_setting));
- enable_dolby_vision(0);assert(dv_applied_output==DV_OUT_LIB);
- submit_output(P,DV_OUT_CORRECTED,CP_FLAG_CHANGE_TC2);full_dma(P);
+ pending(F);dv_pending_output=DV_OUT_FILM;dv_pending_black=DV_BLACK_YCC;writes.clear();dma.clear();
+ apply_stb_core_settings(1,4,false,(3840U<<16)|2160,0);full_dma(F);assert(xbmc_dv_source_applied&&black_writes(DV_BLACK_YCC)==1);
+ memcpy(&dovi_setting,&new_dovi_setting,sizeof(dovi_setting));writes.clear();
+ enable_dolby_vision(0);assert(dv_applied_output==DV_OUT_LIB&&!xbmc_dv_source_applied&&black_writes(DV_BLACK_IPT)==1);
+ submit_output(P,DV_OUT_CORRECTED,DV_BLACK_IPT,CP_FLAG_CHANGE_TC2);full_dma(P);
  puts("output changes: own curves, whole switch, return to the library's curve, disable PASS");return 0;
 }
 int main(int argc,char**argv){
@@ -425,11 +439,12 @@ def run_tests(args):
               'own-curve-change-not-uploaded':('if (dv_pending_output != DV_OUT_LIB &&\n','if (false &&\n'),
               'own-curve-loses-to-const':(' && dv_pending_output == DV_OUT_LIB &&\n        dv_cached_output == DV_OUT_LIB)',' &&\n        dv_cached_output == DV_OUT_LIB)'),
               'const-keeps-own-curve':(' && dv_pending_output == DV_OUT_LIB &&\n        dv_cached_output == DV_OUT_LIB)',' && dv_pending_output == DV_OUT_LIB)'),
+              'black-not-applied':('    dv_apply_black(dv_pending_black);','  (void)0;'),
               'disable-keeps-output':('\t\tdv_output_disabled();','\t\t(void)0;'),
             }
             for name,(old,new) in changes.items():run(replace_once(base,old,new),name,False,mode='output')
             changes={
-              'skipped-claimed':('  if (!skipped)\n    dv_applied_output','  if (true)\n    dv_applied_output'),
+              'skipped-claimed':('  if (!skipped) {\n    dv_applied_output','  if (true) {\n    dv_applied_output'),
               'skip-forgotten':('  dv_cores_behind = skipped;','  dv_cores_behind = false;'),
               'resume-core1-diffed':('  if (dv_cores_behind)\n    reset = true;','  if (false)\n    reset = true;'),
               'resume-core2-diffed':('(force_update_reg & 2) || dv_cores_behind','(force_update_reg & 2)'),

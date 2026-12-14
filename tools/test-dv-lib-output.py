@@ -26,6 +26,8 @@ PREAMBLE = r'''
 #include <string.h>
 typedef uint8_t u8;typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u64;
 #define WRITE_ONCE(a,b) ((a)=(b))
+static u32 black_value;static int black_writes;
+#define VSYNC_WR_MPEG_REG(a,v) do{assert((a)==VPP_POST_BLEND_BLEND_DUMMY_DATA);black_value=(v);++black_writes;}while(0)
 '''
 FIXTURE = r'''
 static void reg(u32*r,const double*m,int shift){
@@ -57,7 +59,7 @@ static bool is_corrected(const struct dovi_setting_s*s,const struct dovi_setting
  }
  return !memcmp(s,&want,sizeof(want))&&dv_pending_output==DV_OUT_CORRECTED;
 }
-#define patch(s,newer,led,flag) dv_lib_patch(s,newer,led,flag)
+#define patch(s,newer,led,flag) assert(!dv_lib_patch(s,NULL,NULL,newer,led,flag))
 '''
 TESTS = r'''
 static void test_curves(void){

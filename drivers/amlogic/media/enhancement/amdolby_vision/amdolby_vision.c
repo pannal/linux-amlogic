@@ -82,7 +82,9 @@ static int dv_new_signal_range = -1;
 static bool xbmc_dv_l11_vsif = true;
 static u32 dv_new_blob_max_hz = 60;
 static bool xbmc_dv_source_native;
+static bool xbmc_dv_source_transport;
 static bool xbmc_dv_offset_fix = true;
+static bool xbmc_dv_source_applied;
 static bool xbmc_dv_new_sdr_route;
 /* The newer library does no display management for SDR output in video
  * priority (identity core1 tone curve, everything above 100 nits clips);
@@ -116,6 +118,10 @@ MODULE_PARM_DESC(dv_new_signal_range, "New backend range: -1 auto, 0 limited, 1 
 MODULE_PARM_DESC(xbmc_dv_l11_vsif, "Permit applied newer-backend L11 metadata in LL VSIF");
 module_param(dv_new_blob_max_hz, uint, 0664);
 module_param(xbmc_dv_source_native, bool, 0664);
+module_param(xbmc_dv_source_transport, bool, 0664);
+MODULE_PARM_DESC(xbmc_dv_source_transport, "Send display-led native DV in the film's own colour format");
+module_param(xbmc_dv_source_applied, bool, 0444);
+MODULE_PARM_DESC(xbmc_dv_source_applied, "The film's own colour format is on the output now");
 module_param(xbmc_dv_offset_fix, bool, 0664);
 MODULE_PARM_DESC(xbmc_dv_offset_fix, "Correct the fixed code offset of display-led DV");
 module_param(xbmc_dv_new_sdr_route, bool, 0664);
@@ -1742,6 +1748,7 @@ static int dolby_core1_set
    * CVM bypass is always active at TM>1 (skips tone mapping LUTs). */
   if (xbmc_dv_vp != 0 && xbmc_dv_vp_tm > 2 && xbmc_dv_vp_tm <= 3) bypass_flag |= 1 << 1;
   if (xbmc_dv_vp != 0 && xbmc_dv_vp_tm > 1) bypass_flag |= 1 << 2; /* VP: bypass CVM */
+  if (dv_pending_output == DV_OUT_FILM) bypass_flag |= (1 << 1) | (1 << 2); /* the film's own format */
 
   VSYNC_WR_DV_REG(DOLBY_CORE1_REG_START + 1, 0x70 | bypass_flag); /* bypass CVM and/or CSC */
   VSYNC_WR_DV_REG(DOLBY_CORE1_REG_START + 1, 0x70 | bypass_flag); /* for delay */
@@ -2286,8 +2293,9 @@ static int dolby_core3_set
   /*   02- HDR10 output, RGB 10 bit 444 PQ*/
   /*   03- Deep color SDR, RGB 10 bit 444 Gamma*/
   /*   04- SDR, RGB 8 bit 444 Gamma*/
-  /* The newer display-led output contains YCC rather than legacy IPT. */
-  if (dv_pending_new && !new_dovi_setting.dovi_ll_enable &&
+  /* The newer display-led output contains YCC rather than legacy IPT; the
+   * film's own format needs the mode that packs without converting. */
+  if (dv_pending_new && dv_pending_output != DV_OUT_FILM && !new_dovi_setting.dovi_ll_enable &&
       (cur_dv_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL ||
        cur_dv_mode == DOLBY_VISION_OUTPUT_MODE_IPT))
     cur_dv_mode = 5;
@@ -2714,8 +2722,11 @@ static void apply_stb_core_settings
   WRITE_ONCE(amdv_multi_dv_mode, dv_pending_new);
   dv_cached_output = dv_pending_output;
   dv_cores_behind = skipped;
-  if (!skipped)
+  if (!skipped) {
     dv_applied_output = dv_pending_output;
+    WRITE_ONCE(xbmc_dv_source_applied, dv_applied_output == DV_OUT_FILM);
+    dv_apply_black(dv_pending_black);
+  }
   dv_backend_publish(enable && (dolby_vision_mask & 1), core1_programmed ? 1 : 0,
                      video_h_size, video_v_size);
 }
@@ -6212,28 +6223,30 @@ static bool source_has_level_5(const u8 *block, size_t size)
 }
 
 // replace core register format meta levels in core_meta with orig meta from source.
-static inline void source_meta_copy(
+// source_header: also describe the signal with the source's own fields and matrices.
+static inline bool source_meta_copy(
   unsigned char* orig_meta_buffer, 
   size_t orig_meta_size,
   struct md_reg_ipcore3 *core_meta,
-  const struct provider_active_area_req_s *area)
+  const struct provider_active_area_req_s *area,
+  bool source_header)
 {
   if (!orig_meta_buffer || !core_meta) {
     pr_err("source_meta_copy: Invalid input parameters (null pointers)\n");
-    return;
+    return false;
   }
 
   // Check if orig_meta_size is valid
   if (orig_meta_size < ETSI_META_OFFSET) {
     pr_err("source_meta_copy: Invalid orig_meta_size (%zu) < ETSI_META_OFFSET (%d)\n", orig_meta_size, ETSI_META_OFFSET);
-    return;
+    return false;
   }
 
   // reverse the metadata formatting from register format back to ETSI format.
   size_t reversed_meta_size = reverse_dv_meta(reversed_meta_buffer, core_meta);
   if (reversed_meta_size == 0) {
     pr_err("source_meta_copy: Could not reverse dv metadata.\n");
-    return;
+    return false;
   }
 
   if ((debug_dolby & 4) && dump_enable) {
@@ -6246,6 +6259,11 @@ static inline void source_meta_copy(
 
   // Copy base ETSI metadata from reversed
   memcpy(combo_meta_buffer, reversed_meta_buffer, ETSI_META_OFFSET);
+  if (source_header) {
+    memcpy(combo_meta_buffer + DV_SRC_MD_YCC2RGB, orig_meta_buffer + DV_SRC_MD_YCC2RGB,
+           DV_SRC_MD_MIN_PQ - DV_SRC_MD_YCC2RGB);
+    combo_meta_buffer[DV_SRC_MD_CHROMA] = 1; // the tunnel is 4:2:2
+  }
 
   size_t combo_meta_size = ETSI_META_OFFSET;
   unsigned char* combo_index = combo_meta_buffer + ETSI_META_OFFSET;
@@ -6276,21 +6294,21 @@ static inline void source_meta_copy(
   {
     size_t payload, level_size;
     if (remaining_input < 5)
-      return;
+      return false;
     payload = get_unaligned_be32(orig_index);
     if (payload > remaining_input - 5)
-      return;
+      return false;
     level = orig_index[4];
     if (level == 5 && payload < 8)
-      return;
+      return false;
     level_size = payload + 5;
     if (level_size > remaining_space)
-      return;
+      return false;
 
     if ((level > 5) && !level_5_done && level_1_done && !live_source_l5)
     {
       if (remaining_space < LEVEL_5_LENGTH || num_levels == 255)
-        return;
+        return false;
       build_level_5_data_select(combo_index, area);
       combo_index += LEVEL_5_LENGTH;
       combo_meta_size += LEVEL_5_LENGTH;
@@ -6298,7 +6316,7 @@ static inline void source_meta_copy(
       num_levels++;
       level_5_done = true;
       if (level_size > remaining_space)
-        return;
+        return false;
     }
 
     /* Skip L8 blocks whose size differs from the first L8 seen —
@@ -6314,11 +6332,11 @@ static inline void source_meta_copy(
         (level > 8))
     {
       if (num_levels == 255)
-        return;
+        return false;
       if (level == 5) {
         level_5_done = true;
         if (remaining_space < LEVEL_5_LENGTH)
-          return;
+          return false;
         /* Substitute source L5 in two cases (both gated by
          * xbmc_detect_active_area as the master enable):
          *   1. xbmc_force_l5_override: unconditional override path
@@ -6398,7 +6416,7 @@ static inline void source_meta_copy(
   if (!level_5_done && level_1_done)
   {
     if (remaining_space < LEVEL_5_LENGTH || num_levels == 255)
-      return;
+      return false;
     build_level_5_data_select(combo_index, area);
     combo_index += LEVEL_5_LENGTH;
     combo_meta_size += LEVEL_5_LENGTH;
@@ -6411,7 +6429,7 @@ static inline void source_meta_copy(
     dump_buffer("DOLBY: combined ETSI display management metadata", combo_meta_buffer, combo_meta_size);
 
   // push back into the core format raw_metadata.
-  prepare_dv_meta(core_meta, combo_meta_buffer, combo_meta_size);
+  return prepare_dv_meta(core_meta, combo_meta_buffer, combo_meta_size) > 0;
 }
 
 static void trace_live_frame_l5(const struct vframe_s *vf,
@@ -6486,6 +6504,7 @@ static int dv_parse_metadata_internal(struct vframe_s *vf,
 	int ret = -1;
 	bool mel_flag = false;
 	bool use_new = false;
+	bool film_format = false;
 	unsigned long time_use = 0;
 	struct timeval start;
 	struct timeval end;
@@ -7272,6 +7291,8 @@ static int dv_parse_metadata_internal(struct vframe_s *vf,
 		    !((dolby_vision_flags & FLAG_FORCE_DOVI_LL) ||
 		      dolby_vision_ll_policy >= DOLBY_VISION_LL_YUV422)) {
 			struct provider_active_area_req_s area = { .vf = vf };
+			u8 *film;
+			int film_size;
 			bool display_led;
 			bool live_l5 = READ_ONCE(xbmc_live_frame_l5) && vf &&
 				toggle_mode != 2 && (use_new || !meta_flag_bl) &&
@@ -7284,20 +7305,33 @@ static int dv_parse_metadata_internal(struct vframe_s *vf,
 			if (live_l5)
 				vf_notify_provider_by_name(dv_provider,
 					VFRAME_EVENT_RECEIVER_GET_ACTIVE_AREA, &area);
-			source_meta_copy((unsigned char *)(use_new ? dv_new_md : md_buf[current_id]),
-				 use_new ? dv_new_md_size : total_md_size, &new_dovi_setting.md_reg3,
-				 live_l5 ? &area : NULL);
+			film = (u8 *)(use_new ? dv_new_md : md_buf[current_id]);
+			film_size = use_new ? dv_new_md_size : total_md_size;
 			display_led = is_meson_g12b_cpu() && xbmc_dv_vp == 0 &&
 				pri_mode == V_PRIORITY &&
 				dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL &&
 				!(dolby_vision_flags & (FLAG_CERTIFICAION |
 					FLAG_BYPASS_CSC | FLAG_BYPASS_CVM |
-					FLAG_FORCE_RGB_OUTPUT));
-			dv_lib_patch(&new_dovi_setting, use_new, display_led, flag);
+					FLAG_FORCE_RGB_OUTPUT)) &&
+				reverse_dv_meta(reversed_meta_buffer,
+						&new_dovi_setting.md_reg3);
+			film_format = dv_lib_patch(&new_dovi_setting,
+				dv_src_film(film, film_size, display_led),
+				reversed_meta_buffer, use_new, display_led, flag);
+			if (!source_meta_copy(film, film_size,
+					&new_dovi_setting.md_reg3,
+					live_l5 ? &area : NULL, film_format) &&
+			    film_format) {
+				/* The TV would decode the film's format as IPT. */
+				dv_lib_restore(&new_dovi_setting);
+				film_format = dv_lib_patch(&new_dovi_setting, NULL,
+					reversed_meta_buffer, use_new,
+					display_led, flag);
+			}
 			if (live_l5 && READ_ONCE(xbmc_live_frame_l5_trace))
 				trace_live_frame_l5(vf, &new_dovi_setting.md_reg3, &area);
 		} else if (flag >= 0) {
-			dv_lib_patch(&new_dovi_setting, use_new, false, flag);
+			dv_lib_patch(&new_dovi_setting, NULL, NULL, use_new, false, flag);
 		}
 
 		if (graphics_trace_cp)
