@@ -17,6 +17,20 @@ def replace_once(src,old,new):
     assert src.count(old)==1,(old,src.count(old))
     return src.replace(old,new)
 
+LIB_OUTPUT_SERVICES=r'''
+/* Kernel services behind the real dv_lib_output.h (C and C++). */
+#ifndef READ_ONCE
+#define READ_ONCE(x) (x)
+#endif
+#define min_t(type,a,b) ((type)(a)<(type)(b)?(type)(a):(type)(b))
+static bool xbmc_dv_offset_fix=true;
+'''
+
+def lib_output(directory):
+    # Older drivers given with --source/--candidate do not have the file.
+    path=directory/'dv_lib_output.h'
+    return LIB_OUTPUT_SERVICES+path.read_text() if path.exists() else ''
+
 PRE=r'''
 #include <cassert>
 #include <cstdint>
@@ -28,6 +42,7 @@ PRE=r'''
 using u8=uint8_t;using u16=uint16_t;using u32=uint32_t;using u64=uint64_t;
 #define WRITE_ONCE(a,b) ((a)=(b))
 #define pr_dolby_dbg(...) ((void)0)
+#define pr_dolby_error(...) ((void)0)
 #define pr_info(...) ((void)0)
 #define BIT(x) (1U<<(x))
 '''
@@ -110,9 +125,10 @@ static void osd_bypass(int){}static void hdr_osd_off(){}static void hdr_vd1_off(
 static void set_hdr_module_status(int,int){}static void video_effect_bypass(int){}
 static void enable_rgb_to_yuv_matrix_for_dvll(int,u32*,int){}static void osd_path_enable(int){}
 static int get_mute_type(){return 0;}static int get_video_mute(){return VIDEO_MUTE_OFF;}
-static int dolby_core1_set(u32*,u32*,u32*,int,int,int,int,int,bool,bool){return 0;}
+static int core1_calls=0,core1_resets=0;
+static int dolby_core1_set(u32*,u32*,u32*,int,int,int,int,int,bool,bool reset){++core1_calls;core1_resets+=reset;return 0;}
 static int stb_dolby_core1_set(u32*,u32*,u32*,int,int,int,int,int,bool,bool){return 0;}
-static void dolby_core3_set(u32,u32*,u32*,u32,u32,bool,u8){}
+static u32 htotal_add=0,vtotal_add=0,vsize_add=0,dolby_vision_diag=0;
 struct Write{u32 address,value;};
 static std::vector<Write> writes;
 static std::vector<u32> dma;
@@ -154,9 +170,116 @@ static void submit(unsigned flag){
  cp_accept(flag);begin();production_frame();
 }
 static int dm_writes(){int n=0;for(auto w:writes)if(w.address>=DOLBY_CORE2A_REG_START+6&&w.address<DOLBY_CORE2A_REG_START+30)++n;return n;}
+static void submit_output(const dm_lut_ipcore&lut,enum dv_output output,unsigned flag){
+ pending(lut);dv_pending_output=output;submit(flag);
+ observing=false;assert(same(new_dovi_setting.dm_lut2,dovi_setting.dm_lut2));
+ assert(dv_applied_output==output);
+}
+static int core3_dm_writes(){int n=0;for(auto w:writes)if(w.address>=DOLBY_CORE3_REG_START+6&&w.address<DOLBY_CORE3_REG_START+32)++n;return n;}
+// All registers and curves went out, and the published state is what they say.
+static void rewritten(const dm_lut_ipcore&lut,enum dv_output output){
+ full_dma(lut);assert(dm_writes()==24);assert(core3_dm_writes()==26);assert(core1_calls==1&&core1_resets==1);
+ assert(dv_applied_output==output);
+}
+static void frame(const dm_lut_ipcore&lut,enum dv_output output,unsigned flag){
+ pending(lut);dv_pending_output=output;core1_calls=core1_resets=0;submit(flag);observing=false;
+}
+// The cores keep the old output: nothing is written and nothing else is claimed.
+static void skipped_frame(const dm_lut_ipcore&lut,enum dv_output output,unsigned flag){
+ const enum dv_output applied=dv_applied_output;
+ dolby_vision_flags|=FLAG_DISABE_CORE_SETTING;frame(lut,output,flag);dolby_vision_flags&=~FLAG_DISABE_CORE_SETTING;
+ assert(writes.empty());assert(dv_applied_output==applied);
+}
+static int skipped_changes(){
+ const unsigned CONST_TC2=CP_FLAG_CONST_TC2|CP_FLAG_CHANGE_TC2;
+ auto L=curve(1),F=curve(2),G=curve(3),invalid=curve(4);
+ dovi_setting.dm_lut2=L;dovi_setting.dm_reg2.vdr_res=(1080U<<16)|1920;
+ for(int i=0;i<3;++i)submit_output(L,DV_OUT_LIB,i?0:CP_FLAG_CHANGE_TC2);
+ // To the corrected output, with another curve on the way; dovi_setting hides it from a diff.
+ skipped_frame(F,DV_OUT_CORRECTED,0);skipped_frame(G,DV_OUT_CORRECTED,0);
+ frame(G,DV_OUT_CORRECTED,0);rewritten(G,DV_OUT_CORRECTED);
+ frame(G,DV_OUT_CORRECTED,0);assert(dma.empty()&&!core1_resets);
+ // Back to the library while it keeps its last curve: that one, not the invalid one or the corrected one.
+ skipped_frame(L,DV_OUT_LIB,CONST_TC2);skipped_frame(invalid,DV_OUT_LIB,0);
+ frame(invalid,DV_OUT_LIB,0);rewritten(L,DV_OUT_LIB);
+ // There and back: the cores never left, but the cache did.
+ skipped_frame(F,DV_OUT_CORRECTED,CP_FLAG_CHANGE_TC2);skipped_frame(L,DV_OUT_LIB,0);
+ frame(L,DV_OUT_LIB,0);rewritten(L,DV_OUT_LIB);
+ // A core3-only update is the first one after the pause, without and with a new output.
+ for(int fix=0;fix<2;++fix){
+  const auto&lut=fix?F:L;const enum dv_output output=fix?DV_OUT_CORRECTED:DV_OUT_LIB;
+  skipped_frame(lut,output,0);pending(lut);dv_pending_output=output;
+  writes.clear();dma.clear();core1_calls=core1_resets=0;apply_stb_core_settings(1,4,false,(3840U<<16)|2160,0);
+  rewritten(lut,output);memcpy(&dovi_setting,&new_dovi_setting,sizeof(dovi_setting));
+ }
+ // Off during the pause.
+ skipped_frame(L,DV_OUT_LIB,CP_FLAG_CHANGE_TC2);writes.clear();
+ enable_dolby_vision(0);assert(dv_applied_output==DV_OUT_LIB&&!dv_cores_behind);
+ puts("skipped core settings: nothing claimed, complete switch afterwards PASS");return 0;
+}
+static dm_lut_ipcore library_frame(const dm_lut_ipcore&lut,unsigned flag){
+ // The control path: the library's registers back, its result, then the patch.
+ pending(lut);dv_lib_restore(&new_dovi_setting);new_dovi_setting.dm_lut2=lut;
+ dv_lib_patch(&new_dovi_setting,dv_pending_new,true,flag);const auto out=new_dovi_setting.dm_lut2;
+ submit(flag);observing=false;assert(same(dovi_setting.dm_lut2,out));return out;
+}
+static u32 point(const u32*lut,int i){return lut[i/2]>>(i&1?15:0)&0x7fff;}
+// The first result of a session says "keep the last curve", and there is none yet.
+static int restarts(){
+ const unsigned CONST_TC2=CP_FLAG_CONST_TC2|CP_FLAG_CHANGE_TC2;
+ for(int fix=0;fix<2;++fix)for(int sessions=0;sessions<3;++sessions){
+  xbmc_dv_offset_fix=fix;dm_lut_ipcore old=curve(1+sessions),invalid=curve(8),C=curve(9);
+  for(int i=0;i<256;++i)invalid.tm_lut_i[i]=99|99<<15;
+  if(sessions){
+   const auto shown=library_frame(old,CP_FLAG_CHANGE_TC2);full_dma(shown);
+   assert(same(library_frame(invalid,CONST_TC2),shown)); // same session: CONST has priority over CHANGE
+   enable_dolby_vision(0);assert(!dv_lib_lut2_valid&&!dv_lib_patched);
+   assert(same(new_dovi_setting.dm_lut2,old)); // the library's own curve, not the patched one
+  }else enable_dolby_vision(0);
+  const auto first=library_frame(invalid,CONST_TC2);full_dma(first);
+  // No curve of the last session and not the invalid one: the same intensity out as in.
+  for(int i=0;i<512;++i){
+   assert(point(first.tm_lut_i,i)==(u32)(i*8+(fix&&i?2:0)));
+   assert(point(first.tm_lut_s,i)==4096&&point(first.sm_lut_i,i)==4096&&point(first.sm_lut_s,i)==4096);
+  }
+  assert(!memcmp(first.g_2_l,invalid.g_2_l,sizeof(first.g_2_l)));
+  assert(same(library_frame(invalid,0),first));assert(same(library_frame(invalid,CONST_TC2),first));
+  const auto fresh=library_frame(C,CP_FLAG_CHANGE_TC2);full_dma(fresh);assert(fix||same(fresh,C));
+  assert(same(library_frame(invalid,CONST_TC2),fresh));assert(same(library_frame(invalid,0),fresh));
+ }
+ puts("restart on CONST: no curve of the last session, usable until the next CHANGE PASS");return 0;
+}
+// dv_lib_patch() hands over a valid graphics curve and changes it without any library flag.
+static int output_changes(){
+ const unsigned CONST_TC2=CP_FLAG_CONST_TC2|CP_FLAG_CHANGE_TC2;
+ auto L=curve(1),P=curve(2),Q=curve(3),invalid=curve(5);
+ dovi_setting.dm_lut2=L;dovi_setting.dm_reg2.vdr_res=(1080U<<16)|1920;
+ submit_output(L,DV_OUT_LIB,CP_FLAG_CHANGE_TC2);submit_output(L,DV_OUT_LIB,0);
+ submit_output(L,DV_OUT_LIB,0);assert(dma.empty());
+ // The same curve still goes out when the rest of the pipeline changes with it.
+ submit_output(L,DV_OUT_CORRECTED,0);full_dma(L);
+ submit_output(P,DV_OUT_CORRECTED,0);full_dma(P);
+ submit_output(P,DV_OUT_CORRECTED,0);assert(dma.empty());
+ submit_output(Q,DV_OUT_CORRECTED,0);full_dma(Q);
+ submit_output(P,DV_OUT_CORRECTED,CONST_TC2);full_dma(P);assert(stb_core2_const_flag);
+ submit_output(P,DV_OUT_CORRECTED,0);submit_output(P,DV_OUT_CORRECTED,0);assert(dma.empty());
+ // Back to the library while it still keeps its last curve: not the patched one.
+ submit_output(L,DV_OUT_LIB,0);full_dma(L);assert(same(dovi_setting.dm_lut2,L));
+ submit_output(invalid,DV_OUT_LIB,0);assert(dma.empty()&&same(dovi_setting.dm_lut2,L));
+ // A core3-only update may not switch the output alone.
+ pending(P);dv_pending_output=DV_OUT_CORRECTED;writes.clear();dma.clear();
+ apply_stb_core_settings(1,4,false,(3840U<<16)|2160,0);full_dma(P);assert(dv_applied_output==DV_OUT_CORRECTED);
+ memcpy(&dovi_setting,&new_dovi_setting,sizeof(dovi_setting));
+ enable_dolby_vision(0);assert(dv_applied_output==DV_OUT_LIB);
+ submit_output(P,DV_OUT_CORRECTED,CP_FLAG_CHANGE_TC2);full_dma(P);
+ puts("output changes: own curves, whole switch, return to the library's curve, disable PASS");return 0;
+}
 int main(int argc,char**argv){
  assert(argc==3);dv_pending_new=atoi(argv[1]);amdv_multi_dv_mode=dv_pending_new;
  const bool adjacent=!strcmp(argv[2],"adjacent");
+ if(!strcmp(argv[2],"output"))return output_changes();
+ if(!strcmp(argv[2],"skipped"))return skipped_changes();
+ if(!strcmp(argv[2],"restart"))return restarts();
  auto O=curve(1),A=curve(2),invalid=curve(3),C=curve(4);
  dovi_setting.dm_lut2=O;dovi_setting.dm_reg2.vdr_res=(1080U<<16)|1920;
  // Startup fixture is already running beyond reconfiguration, so CONST cannot be masked by reset.
@@ -202,7 +325,8 @@ int main(int argc,char**argv){
 }
 '''
 
-def generate(text):
+def generate(text,transport=None):
+    if transport is None:transport=lib_output(ROOT/'drivers/amlogic/media/enhancement/amdolby_vision')
     pub=(ROOT/'include/linux/amlogic/media/amdolbyvision/dolby_vision.h').read_text()
     private=(ROOT/'drivers/amlogic/media/enhancement/amdolby_vision/amdolby_vision.h').read_text()
     types='\n'.join(block(src,sig,True) for src,sig in [
@@ -212,6 +336,7 @@ def generate(text):
         (private,'struct hdr10_infoframe {')]+[(private,'struct '+name+' {') for name in ['ext_level_1','ext_level_2','ext_level_4','ext_level_5','ext_level_6','ext_level_255','ext_md_s','dovi_setting_s']])
     setter=block(text,'static int dolby_core2_set\n')
     apply=block(text,'static void apply_stb_core_settings\n')
+    core3=block(text,'bool is_core3_mute_reg(')+'\n'+block(text,'static int dolby_core3_set\n')
     disable=block(text,'void enable_dolby_vision(int enable)')
     process=block(text,'static int dv_process_internal(')
     start=process.index('\t\t\tapply_stb_core_settings(\n\t\t\t\tdovi_setting_video_flag,')
@@ -226,13 +351,13 @@ def generate(text):
     flagline='stb_core_setting_update_flag |= flag;'
     assert text.count(flagline)==1
     defines=[]
-    for name in ['CP_FLAG_CHANGE_TC2','CP_FLAG_CONST_TC2','CP_FLAG_CHANGE_ALL','DV_CORE2_RECONFIG_CNT','STB_DMA_TBL_SIZE','BYPASS_PROCESS','DOLBY_VISION_LL_DISABLE']:
+    for name in ['CP_FLAG_CHANGE_TC2','CP_FLAG_CONST_TC2','CP_FLAG_CHANGE_ALL','DV_CORE2_RECONFIG_CNT','STB_DMA_TBL_SIZE','BYPASS_PROCESS','DOLBY_VISION_LL_DISABLE','DOLBY_VISION_LL_YUV422']:
         defines.append(next(l for l in text.splitlines() if l.startswith('#define '+name+' ' ) or l.startswith('#define '+name+'\t')))
     defines += [l for l in text.splitlines() if l.startswith('#define FLAG_')]
     defines += [l for l in pub.splitlines() if l.startswith('#define DOLBY_VISION_OUTPUT_MODE') or l.startswith('#define MUTE_TYPE')]
     reg_headers=['drivers/amlogic/media/enhancement/amvecm/arch/vpp_dolbyvision_regs.h','drivers/amlogic/media/enhancement/amvecm/arch/vpp_regs.h','include/linux/amlogic/media/registers/regs/viu_regs.h']
     # Actual register tokens used by these exact functions; simple definitions only.
-    constants=set(re.findall(r'\b(?:DOLBY_[A-Z0-9_]+|VPP_[A-Z0-9_]+|VIU_[A-Z0-9_]+|VPU_HDMI_FMT_CTRL)\b',setter+apply+disable))
+    constants=set(re.findall(r'\b(?:DOLBY_[A-Z0-9_]+|VPP_[A-Z0-9_]+|VIU_[A-Z0-9_]+|VPU_HDMI_FMT_CTRL)\b',setter+core3+apply+disable))
     mapping={}
     for name in reg_headers:
         for l in (ROOT/name).read_text().splitlines():
@@ -241,8 +366,8 @@ def generate(text):
     defines += [mapping[name] for name in sorted(constants) if name in mapping]
     for name in ['CORE1_OFFSET','CORE1_1_OFFSET','CORE2A_OFFSET','CORE3_OFFSET','CORETV_OFFSET']:
         defines.append(mapping[name])
-    defines += ['#define DOLBY_CORE2A 4','#define VPU_DOLBY2 2','#define VPU_DOLBY1A 1','#define VPU_PRIME_DOLBY_RAM 3','#define VPU_DOLBY_CORE3 4','#define VPU_DOLBY1B 5','#define VPU_DOLBY0 6','#define VPU_MEM_POWER_DOWN 1','#define VD1_PATH 0','#define HDR_MODULE_BYPASS 0','#define VPP_MATRIX_NULL 0','#define VIDEO_MUTE_OFF 0','#define VIDEO_MUTE_ON_DV 2']
-    generated=PRE+'\n'.join(defines)+'\n'+types+'\n'+STUBS+'\n'+setter+'\n'+apply+'\n'+disable
+    defines += [next(l for l in (private+pub+text).splitlines() if re.match(r'#define\s+MAX_CORE3_MD_SIZE\b',l)),'#define DOLBY_CORE2A 4','#define VPU_DOLBY2 2','#define VPU_DOLBY1A 1','#define VPU_PRIME_DOLBY_RAM 3','#define VPU_DOLBY_CORE3 4','#define VPU_DOLBY1B 5','#define VPU_DOLBY0 6','#define VPU_MEM_POWER_DOWN 1','#define VD1_PATH 0','#define HDR_MODULE_BYPASS 0','#define VPP_MATRIX_NULL 0','#define VIDEO_MUTE_OFF 0','#define VIDEO_MUTE_ON_DV 2']
+    generated=PRE+'\n'.join(defines)+'\n'+types+'\n'+STUBS+'\n'+transport+'\n'+setter+'\n'+core3+'\n'+apply+'\n'+disable
     generated+='\nstatic void cp_accept(unsigned flag){'+flagline+'}\n'
     # Preserve actual guard, normalization, apply, whole-setting copy and pending-dimension clearing.
     generated+='\nstatic void production_frame(){\nconst bool reset_flag=false;const unsigned core_mask=7;const u8 pps_state=0;\n'+caller_guard+caller+'\nenable_dolby_vision(1);\n}\n'+counter+'\n}\n'+TESTS
@@ -251,12 +376,12 @@ def generate(text):
 def run_tests(args):
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     source=args.source or ((args.candidate/'amdolby_vision.c') if args.candidate else None) or ROOT/'drivers/amlogic/media/enhancement/amdolby_vision/amdolby_vision.c';text=source.read_text()
-    base,parts=generate(text)
+    base,parts=generate(text,lib_output(source.parent))
     (OUT/'production-extraction.cpp').write_text(base)
     info={'source':str(source),'sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'fragments':{k:{'sha256':hashlib.sha256(v.encode()).hexdigest(),'bytes':len(v)}for k,v in parts.items()},'results':[]}
     def run(code,name,expect=True,mode='lifecycle',backend=1):
         cpp=OUT/(name+'.cpp');exe=OUT/name;cpp.write_text(code)
-        cmd=['g++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-unused-variable','-Wno-unused-function','-Wno-unused-parameter','-fno-strict-aliasing','-fsanitize=address,undefined','-fno-omit-frame-pointer','-no-pie',str(cpp),'-o',str(exe)]
+        cmd=['g++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-sign-compare','-Wno-unused-variable','-Wno-unused-function','-Wno-unused-parameter','-fno-strict-aliasing','-fsanitize=address,undefined','-fno-omit-frame-pointer','-no-pie',str(cpp),'-o',str(exe)]
         compile_result=subprocess.run(cmd,capture_output=True,text=True)
         (OUT/(name+'-compile.txt')).write_text(compile_result.stdout+compile_result.stderr)
         assert compile_result.returncode==0,(name,compile_result.stderr)
@@ -270,6 +395,10 @@ def run_tests(args):
         print(r.stdout.strip() if expect else ('Original-code counterexample confirmed: ' if kind=='original-counterexample' else 'Rejected negative control: ')+name)
         if mode=='adjacent' and not expect:print(r.stdout.strip())
     run(base,'newer');run(base,'legacy',backend=0)
+    transport='dv_pending_output' in parts['apply']
+    if transport:
+        for mode in ('output','skipped','restart'):
+            for backend in (1,0):run(base,mode+'-'+str(backend),mode=mode,backend=backend)
     if args.negative_controls:
         changes={
           'missing-retained-copy':('memcpy(&new_dovi_setting.dm_lut2, &dovi_setting.dm_lut2, sizeof(struct dm_lut_ipcore));','(void)0;'),
@@ -289,6 +418,35 @@ def run_tests(args):
           'missing-publication':('memcpy(&dovi_setting, &new_dovi_setting, sizeof(dovi_setting));','(void)0;'),
         }
         for name,(old,new) in changes.items():run(replace_once(base,old,new),name,False)
+        if transport:
+            changes={
+              'output-change-not-uploaded':('    mask |= 7;\n    force_set_lut = true;\n  }\n  if (dv_cores','    mask |= 7;\n  }\n  if (dv_cores'),
+              'output-change-keeps-mask':('    mask |= 7;\n    force_set_lut = true;','    force_set_lut = true;'),
+              'own-curve-change-not-uploaded':('if (dv_pending_output != DV_OUT_LIB &&\n','if (false &&\n'),
+              'own-curve-loses-to-const':(' && dv_pending_output == DV_OUT_LIB &&\n        dv_cached_output == DV_OUT_LIB)',' &&\n        dv_cached_output == DV_OUT_LIB)'),
+              'const-keeps-own-curve':(' && dv_pending_output == DV_OUT_LIB &&\n        dv_cached_output == DV_OUT_LIB)',' && dv_pending_output == DV_OUT_LIB)'),
+              'disable-keeps-output':('\t\tdv_output_disabled();','\t\t(void)0;'),
+            }
+            for name,(old,new) in changes.items():run(replace_once(base,old,new),name,False,mode='output')
+            changes={
+              'skipped-claimed':('  if (!skipped)\n    dv_applied_output','  if (true)\n    dv_applied_output'),
+              'skip-forgotten':('  dv_cores_behind = skipped;','  dv_cores_behind = false;'),
+              'resume-core1-diffed':('  if (dv_cores_behind)\n    reset = true;','  if (false)\n    reset = true;'),
+              'resume-core2-diffed':('(force_update_reg & 2) || dv_cores_behind','(force_update_reg & 2)'),
+              'resume-core3-diffed':('(force_update_reg & 4) || dv_cores_behind','(force_update_reg & 4)'),
+              'resume-partly':('dv_pending_output != dv_applied_output || dv_cores_behind','dv_pending_output != dv_applied_output'),
+              'const-against-cores':('dv_cached_output == DV_OUT_LIB)','dv_applied_output == DV_OUT_LIB)'),
+              'disable-keeps-skip':('\tdv_cores_behind = false;\n','\t(void)0;\n'),
+            }
+            for name,(old,new) in changes.items():run(replace_once(base,old,new),name,False,mode='skipped')
+            changes={
+              'disable-keeps-curve':('\tdv_lib_lut2_valid = false;\n\tdv_lib_lut2_kept = false;\n\tdv_cores','\tdv_lib_lut2_kept = false;\n\tdv_cores'),
+              'disable-keeps-patched':('\tdv_lib_patched = false;\n','\t(void)0;\n'),
+              'disable-leaves-patched-setting':('\tdv_lib_restore(&new_dovi_setting);\n\tdv_lib_patched','\tdv_lib_patched'),
+              'invalid-first-curve':('\t\tdv_lib_straight_lut(&setting->dm_lut2);\n','\t\t(void)0;\n'),
+              'first-curve-not-kept':('\t\tdv_lib_straight_lut(&setting->dm_lut2);\n\t\tdv_lib_lut2 = setting->dm_lut2;\n','\t\tdv_lib_straight_lut(&setting->dm_lut2);\n'),
+            }
+            for name,(old,new) in changes.items():run(replace_once(base,old,new),name,False,mode='restart')
         old=parts['caller'];copy='memcpy(&dovi_setting, &new_dovi_setting, sizeof(dovi_setting));'
         early=copy+'\n'+old.replace(copy,'(void)0;')
         run(replace_once(base,old,early),'premature-publication',False)

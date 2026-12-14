@@ -28,6 +28,7 @@ def function(name):
 globals_=driver[driver.index('DEFINE_SPINLOCK(dovi_lock);'):driver.index('static void dv_legacy_release(void);')]
 boost=driver[driver.index('static const u16 nits_to_pq12_tbl'):driver.index('static unsigned int dolby_vision_graphic_min')]
 helpers=(p/'dv_backend.h').read_text()
+lib_output=''.join(l+'\n' for l in driver.splitlines() if re.match(r'#define CP_FLAG_CONST_TC2|#define CP_FLAG_CHANGE_TC2',l))+(p/'dv_lib_output.h').read_text()
 format_helpers=driver[driver.index('#define LEVEL_3_LENGTH'):driver.index('static void trace_live_frame_l5(')]
 start=driver.index('static inline int prepare_dv_meta'); brace=driver.index('{',start);end=brace+1;depth=1
 while depth:
@@ -101,6 +102,7 @@ static bool host_ll;
 static bool is_dv_ll(void){return host_ll;}
 static u16 get_unaligned_be16(const void *v){const u8*p=v;return p[0]<<8|p[1];}
 static void put_unaligned_be16(u16 n,void *v){u8*p=v;p[0]=n>>8;p[1]=n;}
+#define min_t(type,a,b) ((type)(a)<(type)(b)?(type)(a):(type)(b))
 static char cp_log[256];
 #undef pr_info
 #define pr_info(...) snprintf(cp_log,sizeof(cp_log),__VA_ARGS__)
@@ -487,6 +489,17 @@ static void test_cmv4_routes(void)
  assert(dv_prepare_new(&req, false, false));
 }
 
+/* The library works on its own registers; a failed call keeps the patched ones. */
+static void test_cp_restores(void){
+ static struct dovi_setting_s s,lib,patched;memset(&lib,0,sizeof(lib));
+ for(int i=0;i<256;++i)lib.dm_lut1.tm_lut_i[i]=lib.dm_lut2.tm_lut_i[i]=i+1;
+ s=lib;dv_lib_patch(&s,true,true,CP_FLAG_CHANGE_TC2);assert(dv_pending_output==DV_OUT_CORRECTED);patched=s;
+ cp_ret=-EINVAL;assert(run(true,&s)==-EINVAL);assert(!memcmp(&s,&patched,sizeof(s)));
+ assert(!memcmp(&dv_cp_candidate.dm_lut1,&lib.dm_lut1,sizeof(lib.dm_lut1)));assert(!memcmp(&dv_cp_candidate.dm_lut2,&lib.dm_lut2,sizeof(lib.dm_lut2)));
+ assert(!memcmp(&dv_cp_candidate.dm_reg3,&lib.dm_reg3,sizeof(lib.dm_reg3)));
+ cp_ret=0;assert(run(true,&s)==0);assert(!memcmp(&s.dm_lut1,&lib.dm_lut1,sizeof(lib.dm_lut1)));
+ dv_lib_patch(&s,true,false,CP_FLAG_CHANGE_TC2);
+}
 static void test_cp(void){
  struct dovi_setting_s s={0},before; s.video_width=123;before=s;cp_ret=-EINVAL;
  assert(run(true,&s)==-EINVAL);assert(!memcmp(&s,&before,sizeof(s)));assert(old_reset_calls==1&&dv_context_new);
@@ -513,10 +526,10 @@ static void test_quiescence(void){
  assert(!pthread_join(call,NULL)&&!pthread_join(unreg,NULL));assert(unreg_done&&!p_funcs_new&&!dv_new_backend_available&&!new_owner.refs&&!old_owner.refs&&!dv_new_legacy_ref&&!dv_context_new&&!dv_new_parser_ready);
  assert(unregister_dv_functions_multi()==0);metadata_parser=NULL;assert(unregister_dv_functions()==0);assert(!p_funcs_stb&&!module_installed&&!ko_info);
 }
-int main(void){setup();test_registration();test_routes();test_raw();test_ll();test_source_copy();test_cp();test_cmv4_routes();test_sdr_metadata();test_quiescence();puts("PASS: extracted routing/raw/LL/L5/CMv4 metadata, SDR controls and L1 diagnostics, CP rollback, registration ownership and whole-transaction unregister quiescence");return 0;}
+int main(void){setup();test_registration();test_routes();test_raw();test_ll();test_source_copy();test_cp();test_cp_restores();test_cmv4_routes();test_sdr_metadata();test_quiescence();puts("PASS: extracted routing/raw/LL/L5/CMv4 metadata, SDR controls and L1 diagnostics, CP rollback, registration ownership and whole-transaction unregister quiescence");return 0;}
 '''
 observation=driver[driver.index('static DEFINE_SPINLOCK(dv_backend_lock);'):driver.index('EXPORT_SYMBOL(dolby_vision_backend_reset)')]
-combined=preamble+public+private+abi+area_request+globals_+observation+services+boost+helpers+format_helpers+''.join(function(n) for n in ['register_dv_functions','unregister_dv_functions','register_dv_functions_multi','unregister_dv_functions_multi','dolby_vision_parse_metadata'])+tests
+combined=preamble+public+private+abi+area_request+globals_+observation+services+lib_output+boost+helpers+format_helpers+''.join(function(n) for n in ['register_dv_functions','unregister_dv_functions','register_dv_functions_multi','unregister_dv_functions_multi','dolby_vision_parse_metadata'])+tests
 flags=['-std=gnu11','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-variable','-Wno-unused-parameter','-Wno-sign-compare','-Wno-unused-but-set-variable','-fsanitize=address,undefined','-fno-omit-frame-pointer','-pthread']
 variants=[('production',combined)]
 if a.negative_controls:
@@ -533,6 +546,7 @@ if a.negative_controls:
       ('lost_legacy_lifetime','dv_new_legacy_ref = true;','dv_new_legacy_ref = false;'),
       ('unregister_without_transaction','dv_wait_transaction();','/* deliberately unsafe negative control */'),
       ('publish_failed_output','if (ret >= 0)\n\t\t*setting = dv_cp_candidate;','*setting = dv_cp_candidate;'),
+      ('library_sees_own_patch','dv_lib_restore(&dv_cp_candidate);','(void)0;'),
       ('reverse_word_count','dw_needed = 1 + (byte_size - 1 + 3) / 4;','dw_needed = (byte_size + 3) / 4;'),
       ('unchecked_l5_append','if (remaining_space < LEVEL_5_LENGTH || num_levels == 255)\n      return;','if (num_levels == 255)\n      return;'),
     ]

@@ -221,7 +221,7 @@ def main():
     def run(name, cpp, expect=True, argv=()):
         src, exe = args.output/(name+'.cpp'), args.output/name
         src.write_text(cpp)
-        cmd = ['g++','-std=gnu++17','-O0','-g','-Wall','-Wextra','-Werror','-Wno-unused-variable','-Wno-unused-function','-Wno-unused-parameter','-fno-strict-aliasing','-fsanitize=address,undefined','-fno-omit-frame-pointer','-no-pie',str(src),'-o',str(exe)]
+        cmd = ['g++','-std=gnu++17','-O0','-g','-Wall','-Wextra','-Werror','-Wno-sign-compare','-Wno-unused-variable','-Wno-unused-function','-Wno-unused-parameter','-fno-strict-aliasing','-fsanitize=address,undefined','-fno-omit-frame-pointer','-no-pie',str(src),'-o',str(exe)]
         r = subprocess.run(cmd, capture_output=True, text=True)
         (args.output/(name+'-compile.log')).write_text(r.stdout+r.stderr)
         assert r.returncode == 0, (name, r.stderr)
