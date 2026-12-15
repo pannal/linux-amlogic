@@ -46,7 +46,7 @@ static void(*backend_hook)()=nullptr;
 static bool is_meson_g12b_cpu(){return fixture_g12b;}
 static bool graphic_pq_active(){return fixture_pq;}
 static bool dv_graphics_probe_backend(u64*epoch,bool){*epoch=fixture_epoch;if(backend_hook){auto h=backend_hook;backend_hook=nullptr;h();}return fixture_backend;}
-static bool xbmc_dv_source_native=true,dv_new_blob_enable=true;
+static bool dv_new_blob_enable=true;
 static u32 dolby_vision_graphic_min=50,dolby_vision_graphic_max=300,dolby_vision_graphics_priority=0;
 static u32 dolby_vision_policy=0,dolby_vision_target_min=1,dolby_vision_target_max[8][8]={{4000}};
 static int dv_new_signal_range=-1;

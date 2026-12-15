@@ -428,6 +428,7 @@ static int dv_run_control_path(bool use_new,
 	}
 	dv_pending_l11 = false;
 	dv_cp_candidate = *setting;
+	dv_lib_restore(&dv_cp_candidate);
 	if (changed)
 		dv_cp_candidate.mode_changed = 1;
 	if (in == FORMAT_DOVI || in == FORMAT_DOVI_LL) {
