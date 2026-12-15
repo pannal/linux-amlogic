@@ -104,6 +104,11 @@ static void hdmitx_resend_div40(struct hdmitx_dev *hdev);
 static unsigned int hdmitx_get_frame_duration(void);
 
 static DEFINE_MUTEX(setclk_mutex);
+/* 1: a frac_rate_policy-only change on the same mode retunes the HPLL live */
+static bool frac_seamless = true;
+/* armed by a successful modeset, protected by setclk_mutex */
+static bool frac_live_ok;
+static char frac_live_name[32];
 static DEFINE_MUTEX(getedid_mutex);
 
 /* Bumped by syscore resume on each wake from suspend to RAM, before
@@ -916,6 +921,7 @@ static int set_disp_mode_auto_locked(void)
 	int colour_depths[] = { 8, 10, 12, 16 };
 	char* colour_sampling[] = {"RGB","YUV422","YUV444","YUV420"};
 
+	frac_live_ok = false;
 	memset(mode, 0, sizeof(mode));
 	hdev->ready = 0;
 
@@ -1183,6 +1189,10 @@ static int set_disp_mode_auto_locked(void)
 	memcpy(hdev->backup_fmt_attr, hdev->fmt_attr, 16);
 	hdev->backup_frac_rate_policy = hdev->frac_rate_policy;
 	hdev->backup_phy_idx = hdev->phy_idx;
+	if (ret >= 0 && hdev->cur_VIC != HDMI_Unknown) {
+		strlcpy(frac_live_name, info->name, sizeof(frac_live_name));
+		frac_live_ok = true;
+	}
 	return ret;
 }
 
@@ -6097,6 +6107,26 @@ static DEVICE_ATTR(vic, 0664, show_vic, store_vic);
 static DEVICE_ATTR(phy, 0664, show_phy, store_phy);
 static DEVICE_ATTR(sspll, 0664, show_sspll, store_sspll);
 static DEVICE_ATTR(frac_rate_policy, 0664, show_frac_rate, store_frac_rate);
+
+static ssize_t frac_seamless_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(frac_seamless));
+}
+
+static ssize_t frac_seamless_store(struct device *dev,
+	struct device_attribute *attr, const char *buf, size_t count)
+{
+	bool value;
+
+	if (kstrtobool(buf, &value))
+		return -EINVAL;
+	WRITE_ONCE(frac_seamless, value);
+	return count;
+}
+
+static DEVICE_ATTR(frac_seamless, 0644, frac_seamless_show,
+		   frac_seamless_store);
 static DEVICE_ATTR(rxsense_policy, 0644, show_rxsense_policy,
 	store_rxsense_policy);
 static DEVICE_ATTR(cedst_policy, 0664, show_cedst_policy, store_cedst_policy);
@@ -6152,6 +6182,43 @@ static struct vinfo_s *hdmitx_get_current_vinfo(void)
 	return hdmitx_device.vinfo;
 }
 
+/*
+ * The mode string and every transport attribute but frac_rate_policy are
+ * those of the last successful modeset: retune the HPLL fractional word and
+ * the audio N only, so the sink keeps lock (no PHY off, no VENC reset).
+ */
+static bool hdmitx_frac_live_switch(struct hdmitx_dev *hdev,
+	struct vinfo_s *vinfo)
+{
+	bool ok;
+
+	if (!READ_ONCE(frac_seamless) || !vinfo || !vinfo->name ||
+	    hdev->chip_type < MESON_CPU_ID_G12A ||
+	    hdev->chip_type > MESON_CPU_ID_SM1)
+		return false;
+	mutex_lock(&setclk_mutex);
+	ok = frac_live_ok && hdev->ready && hdev->hpd_state &&
+	     hdev->cur_VIC != HDMI_Unknown && hdev->para &&
+	     hdev->cur_video_param &&
+	     !strncmp(vinfo->name, frac_live_name, sizeof(frac_live_name)) &&
+	     hdev->backup_frac_rate_policy != hdev->frac_rate_policy &&
+	     !memcmp(hdev->backup_fmt_attr, hdev->fmt_attr, 16) &&
+	     hdev->backup_phy_idx == hdev->phy_idx &&
+	     !hdev->flag_3dfp && !hdev->flag_3dtb && !hdev->flag_3dss &&
+	     hdmitx_g12a_hpll_frac_live(hdev->frac_rate_policy);
+	if (ok) {
+		hdev->backup_frac_rate_policy = hdev->frac_rate_policy;
+		/* audio N follows the TMDS clock (tmds_clk derives from frac) */
+		hdmitx_set_audio(hdev, &hdev->cur_audio_param);
+		edidinfo_attach_to_vinfo(hdev);
+	}
+	mutex_unlock(&setclk_mutex);
+	if (ok)
+		pr_info("hdmitx: %s frac %d live, no modeset\n", vinfo->name,
+			hdev->frac_rate_policy);
+	return ok;
+}
+
 static int hdmitx_set_current_vmode(enum vmode_e mode)
 {
 	struct vinfo_s *vinfo;
@@ -6163,6 +6230,9 @@ static int hdmitx_set_current_vmode(enum vmode_e mode)
 		recalc_vinfo_sync_duration(vinfo,
 			hdmitx_device.frac_rate_policy);
 
+	if (!(mode & VMODE_INIT_BIT_MASK) && get_hpd_state() &&
+	    hdmitx_frac_live_switch(&hdmitx_device, vinfo))
+		return 0;
 	if (!(mode & VMODE_INIT_BIT_MASK) && get_hpd_state())
 		set_disp_mode_auto();
 	else {
@@ -6258,6 +6328,7 @@ static int hdmitx_module_disable(enum vmode_e cur_vmod)
 {
 	struct hdmitx_dev *hdev = &hdmitx_device;
 
+	frac_live_ok = false;
 	hdev->hwop.cntlconfig(hdev, CONF_CLR_AVI_PACKET, 0);
 	hdev->hwop.cntlconfig(hdev, CONF_CLR_VSDB_PACKET, 0);
 	hdev->hwop.cntlmisc(hdev, MISC_TMDS_PHY_OP, TMDS_PHY_DISABLE);
@@ -7644,6 +7715,7 @@ static int amhdmitx_probe(struct platform_device *pdev)
 	ret = device_create_file(dev, &dev_attr_vic);
 	ret = device_create_file(dev, &dev_attr_phy);
 	ret = device_create_file(dev, &dev_attr_frac_rate_policy);
+	ret = device_create_file(dev, &dev_attr_frac_seamless);
 	ret = device_create_file(dev, &dev_attr_sspll);
 	ret = device_create_file(dev, &dev_attr_rxsense_policy);
 	ret = device_create_file(dev, &dev_attr_rxsense_state);
@@ -7801,6 +7873,7 @@ static int amhdmitx_remove(struct platform_device *pdev)
 	device_remove_file(dev, &dev_attr_avmute);
 	device_remove_file(dev, &dev_attr_vic);
 	device_remove_file(dev, &dev_attr_frac_rate_policy);
+	device_remove_file(dev, &dev_attr_frac_seamless);
 	device_remove_file(dev, &dev_attr_sspll);
 	device_remove_file(dev, &dev_attr_rxsense_policy);
 	device_remove_file(dev, &dev_attr_rxsense_state);

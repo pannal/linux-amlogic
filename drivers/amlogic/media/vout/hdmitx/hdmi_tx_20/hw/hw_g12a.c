@@ -205,6 +205,44 @@ static void set_hpll_hclk_dongle_5940m(void)
 	pr_info("HPLL: 0x%x\n", hd_read_reg(P_HHI_HDMI_PLL_CNTL0));
 }
 
+/*
+ * Same VIC, only frac_rate_policy changes (e.g. 2160p30 <-> 2160p29.97):
+ * rewrite the HPLL fractional word only. The sigma-delta modulator takes
+ * the new value without a relock, so the sink keeps TMDS lock (box-tested
+ * on G12B: the HDMI receiver never dropped). CNTL3/4 are NOT rewritten:
+ * doing so live makes the sink lose the signal. Only HPLL setups whose
+ * integer part identifies one clock with a frac twin are handled; anything
+ * else returns false and the caller does a full modeset.
+ */
+bool hdmitx_g12a_hpll_frac_live(unsigned int frac_rate)
+{
+	static const unsigned int tab[][3] = {
+		/* m, CNTL1 frac, CNTL1 integer */
+		{ 0xf7, 0x8148, 0x10000 },	/* 5940000 v1 */
+		{ 0xe1, 0x0000, 0x7333 },	/* 5405400 */
+		{ 0xb9, 0xe10e, 0x14000 },	/* 4455000 */
+		{ 0x9a, 0x110e1, 0x16000 },	/* 3712500 */
+	};
+	unsigned int cntl0 = hd_read_reg(P_HHI_HDMI_PLL_CNTL0);
+	unsigned int cntl1 = hd_read_reg(P_HHI_HDMI_PLL_CNTL1);
+	unsigned int i;
+
+	if (((cntl0 >> 30) & 0x3) != 0x3)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(tab); i++) {
+		if ((cntl0 & 0xff) != tab[i][0])
+			continue;
+		if (cntl1 != tab[i][frac_rate ? 2 : 1])
+			return false;
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL1, tab[i][frac_rate ? 1 : 2]);
+		pr_info("hdmitx: HPLL frac live %d: CNTL1 0x%x -> 0x%x, CNTL0 0x%x\n",
+			frac_rate, cntl1, hd_read_reg(P_HHI_HDMI_PLL_CNTL1),
+			hd_read_reg(P_HHI_HDMI_PLL_CNTL0));
+		return true;
+	}
+	return false;
+}
+
 void set_g12a_hpll_clk_out(unsigned int frac_rate, unsigned int clk)
 {
 	struct hdmitx_dev *hdev = get_hdmitx_device();
