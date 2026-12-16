@@ -2788,8 +2788,8 @@ enum audio_mute_action {
 	AUDIO_MUTE_CURRENT,
 };
 
-/* Active sampler/FIFO reset windows in hdmitx_set_audmode(); see
- * audio_cfg_clk_borrow(). Protected by audio_mute_lock.
+/* Active sampler/FIFO reset windows in hdmitx_set_audmode() and
+ * MISC_AUDIO_RESET; see audio_cfg_clk_borrow(). Protected by audio_mute_lock.
  */
 static unsigned int audio_cfg_clk_borrowers;
 
@@ -2847,9 +2847,12 @@ static void audio_acr_confirm(void)
 		pr_info(HW "enable ACR: [0x10e3] = 0x%x\n", data32);
 }
 
-/* The sampler and FIFO resets in hdmitx_set_audmode() run in the audio
- * sampler clock domains, which audio_mute_op() gates while audio is muted
- * (for example under the HDR pre-arm hold). Keep those clocks running for the
+/* The sampler and FIFO resets in hdmitx_set_audmode() and MISC_AUDIO_RESET
+ * run in the audio sampler clock domains, which audio_mute_op() gates while
+ * audio is muted (for example under the HDR pre-arm hold). MISC_AUDIO_RESET
+ * comes from the audio notifier's fifo_rst request, which can arrive after
+ * hdmitx_set_audmode() returned or without it running at all (an identical
+ * prepare). Keep those clocks running for the
  * reset window only: the clocks are live while unmuted or while any window
  * is active, and the last window out re-gates them only if still muted.
  * ACR and audio InfoFrame packets are not touched here.
@@ -4553,7 +4556,9 @@ static int hdmitx_cntl_misc(struct hdmitx_dev *hdev, unsigned int cmd,
 			hdmitx_hdcp_opr(0xf);
 		}
 		break;
-	case MISC_AUDIO_RESET:
+	case MISC_AUDIO_RESET: {
+		bool clk_muted = audio_cfg_clk_borrow(true, false);
+
 		 /* bit3: i2s_rst bit4: spdif_rst */
 		hdmitx_wr_reg(HDMITX_DWC_MC_SWRSTZREQ, 0xe7);
 		hdmitx_set_reg_bits(HDMITX_DWC_AUD_SPDIF0, 1, 7, 1);
@@ -4565,7 +4570,9 @@ static int hdmitx_cntl_misc(struct hdmitx_dev *hdev, unsigned int cmd,
 		hdmitx_wr_reg(HDMITX_DWC_AUD_N1,
 			      hdmitx_rd_reg(HDMITX_DWC_AUD_N1));
 		udelay(1);
+		audio_cfg_clk_borrow(false, clk_muted);
 		break;
+	}
 	default:
 		break;
 	}
