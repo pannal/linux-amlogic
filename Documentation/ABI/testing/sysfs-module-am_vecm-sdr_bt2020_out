@@ -1,0 +1,21 @@
+What:		/sys/module/am_vecm/parameters/sdr_bt2020_out
+Date:		December 2026
+Description:
+		Default 0. Read/write 0 or 1; other values return -EINVAL.
+		With 1, on a sink that declares BT.2020 and HDR10 with a YCbCr
+		output and no forced output format or gamut conversion, SDR video
+		and the GUI are sent as BT.2020 colour with the SDR transfer
+		(BT.709 primaries converted to BT.2020), so an HDR10 entry or exit
+		changes only the DRM packet and not the AVI colorimetry. A change
+		in either direction is applied on the next vsync, including when
+		no video is playing, so 1 -> 0 returns an idle GUI to BT.709.
+		Used with /sys/class/amhdmitx/amhdmitx0/native_hdr_mute_bypass.
+
+		YCbCr means the format applied by the last successful hdmitx
+		modeset (an "attr" write without "now" does not count): an RGB
+		wire is not eligible (its output CSC is BT.709 only), and neither
+		is any output with CONFIG_DRM_MESON_HDMI, whose wire format is not
+		queried. The BT.709 -> BT.2020 primaries matrix is
+		applied to gamma-encoded RGB, an approximation that is exact for
+		greys and close for typical SDR colours. Mode 4 (BT.2020 SDR) is
+		reported as SDR in the HDMI HDR uevent.

@@ -1812,6 +1812,14 @@ static int hdmitx_edid_block_parse(struct hdmitx_dev *hdev,
 					VIC &= (~0x80);
 					prxcap->native_VIC = VIC;
 				}
+				if (VIC == HDMI_3840x2160p30_16x9)
+					prxcap->vdb_hdmi14_4k |= 1 << 0;
+				else if (VIC == HDMI_3840x2160p25_16x9)
+					prxcap->vdb_hdmi14_4k |= 1 << 1;
+				else if (VIC == HDMI_3840x2160p24_16x9)
+					prxcap->vdb_hdmi14_4k |= 1 << 2;
+				else if (VIC == HDMI_4096x2160p24_256x135)
+					prxcap->vdb_hdmi14_4k |= 1 << 3;
 				prxcap->VIC[prxcap->VIC_count] = VIC;
 				prxcap->VIC_count++;
 			}
