@@ -264,6 +264,18 @@ static void set_gxb_hpll_clk_out(unsigned int frac_rate, unsigned int clk)
 		else
 			hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x49cd, 0, 16);
 		break;
+	case 5400000:
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL, 0x58000270);
+		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x0, 0, 16);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL3, 0x135c5091);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL4, 0x801da72c);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL5, 0x71486980);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL6, 0x00000e55);
+		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL, 0x0, 28, 1);
+		WAIT_FOR_PLL_LOCKED(P_HHI_HDMI_PLL_CNTL);
+		pr_info("HPLL: 0x%x\n", hd_read_reg(P_HHI_HDMI_PLL_CNTL));
+		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x4800, 0, 16);
+		break;
 	case 4455000:
 		hd_write_reg(P_HHI_HDMI_PLL_CNTL, 0x5800025c);
 		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x0, 0, 16);
@@ -320,6 +332,17 @@ static void set_gxb_hpll_clk_out(unsigned int frac_rate, unsigned int clk)
 		else
 			hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x4914, 0, 16);
 		break;
+	case 3240000:
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL, 0x58000243);
+		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x0, 0, 16);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL3, 0x0d5c5091);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL4, 0x801da72c);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL5, 0x71486980);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL6, 0x00000e55);
+		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL, 0x4, 28, 3);
+		pr_info("HPLL: 0x%x\n", hd_read_reg(P_HHI_HDMI_PLL_CNTL));
+		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x4800, 0, 16);
+		break;
 	case 2970000:
 		hd_write_reg(P_HHI_HDMI_PLL_CNTL, 0x5800023d);
 		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x0, 0, 16);
@@ -350,6 +373,17 @@ static void set_gxb_hpll_clk_out(unsigned int frac_rate, unsigned int clk)
 		else
 			hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x4171, 0, 16);
 		break;
+	case 4320000:
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL, 0x5800025a);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL2, 0x00000000);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL3, 0x0d5c5091);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL4, 0x801da72c);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL5, 0x71486980);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL6, 0x00000e55);
+		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL, 0x0, 28, 1);
+		WAIT_FOR_PLL_LOCKED(P_HHI_HDMI_PLL_CNTL);
+		pr_info("HPLL: 0x%x\n", hd_read_reg(P_HHI_HDMI_PLL_CNTL));
+		break;
 	default:
 		pr_info("error hpll clk: %d\n", clk);
 		break;
@@ -379,6 +413,17 @@ static void set_gxtvbb_hpll_clk_out(unsigned int frac_rate, unsigned int clk)
 			hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x4200, 0, 16);
 		else
 			hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x4273, 0, 16);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL3, 0x12dc5081);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL4, 0x801da72c);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL5, 0x71486980);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL6, 0x00002e55);
+		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL, 0x0, 28, 1);
+		WAIT_FOR_PLL_LOCKED(P_HHI_HDMI_PLL_CNTL);
+		pr_info("HPLL: 0x%x\n", hd_read_reg(P_HHI_HDMI_PLL_CNTL));
+		break;
+	case 5400000:
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL, 0x58000270);
+		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x4200, 0, 16);
 		hd_write_reg(P_HHI_HDMI_PLL_CNTL3, 0x12dc5081);
 		hd_write_reg(P_HHI_HDMI_PLL_CNTL4, 0x801da72c);
 		hd_write_reg(P_HHI_HDMI_PLL_CNTL5, 0x71486980);
@@ -438,6 +483,16 @@ static void set_gxtvbb_hpll_clk_out(unsigned int frac_rate, unsigned int clk)
 		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL, 0x4, 28, 3);
 		pr_info("HPLL: 0x%x\n", hd_read_reg(P_HHI_HDMI_PLL_CNTL));
 		break;
+	case 3240000:
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL, 0x58000243);
+		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x4200, 0, 16);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL3, 0x0d5c5091);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL4, 0x801da72c);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL5, 0x71486980);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL6, 0x00002e55);
+		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL, 0x4, 28, 3);
+		pr_info("HPLL: 0x%x\n", hd_read_reg(P_HHI_HDMI_PLL_CNTL));
+		break;
 	case 2970000:
 		hd_write_reg(P_HHI_HDMI_PLL_CNTL, 0x5800023d);
 		if (frac_rate)
@@ -460,6 +515,17 @@ static void set_gxtvbb_hpll_clk_out(unsigned int frac_rate, unsigned int clk)
 			hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x0, 0, 16);
 		else
 			hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL2, 0x405c, 0, 16);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL3, 0x0d5c5091);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL4, 0x801da72c);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL5, 0x71486980);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL6, 0x00002e55);
+		hd_set_reg_bits(P_HHI_HDMI_PLL_CNTL, 0x0, 28, 1);
+		WAIT_FOR_PLL_LOCKED(P_HHI_HDMI_PLL_CNTL);
+		pr_info("HPLL: 0x%x\n", hd_read_reg(P_HHI_HDMI_PLL_CNTL));
+		break;
+	case 4320000:
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL, 0x5800025a);
+		hd_write_reg(P_HHI_HDMI_PLL_CNTL2, 0x00000000);
 		hd_write_reg(P_HHI_HDMI_PLL_CNTL3, 0x0d5c5091);
 		hd_write_reg(P_HHI_HDMI_PLL_CNTL4, 0x801da72c);
 		hd_write_reg(P_HHI_HDMI_PLL_CNTL5, 0x71486980);
@@ -840,13 +906,17 @@ static void set_enci_div(struct hdmitx_dev *hdev, unsigned int div)
  */
 static struct hw_enc_clk_val_group setting_enc_clk_val_24[] = {
 	{{HDMI_720x480i60_16x9, HDMI_720x480i60_4x3,
-	  HDMI_720x576i50_16x9, HDMI_720x576i50_4x3,
 	  HDMI_VIC_END},
 		4324320, 4, 4, 1, VID_PLL_DIV_5, 1, 2, -1, 2},
-	{{HDMI_720x576p50_16x9, HDMI_720x576p50_4x3,
-	  HDMI_720x480p60_16x9, HDMI_720x480p60_4x3,
+	{{HDMI_720x576i50_16x9, HDMI_720x576i50_4x3,
+	  HDMI_VIC_END},
+		4320000, 4, 4, 1, VID_PLL_DIV_5, 1, 2, -1, 2},
+	{{HDMI_720x480p60_16x9, HDMI_720x480p60_4x3,
 	  HDMI_VIC_END},
 		4324320, 4, 4, 1, VID_PLL_DIV_5, 1, 2, 2, -1},
+	{{HDMI_720x576p50_16x9, HDMI_720x576p50_4x3,
+	  HDMI_VIC_END},
+		4320000, 4, 4, 1, VID_PLL_DIV_5, 1, 2, 2, -1},
 	{{HDMI_1280x720p50_16x9,
 	  HDMI_1280x720p60_16x9,
 	  HDMI_VIC_END},
@@ -974,13 +1044,17 @@ static struct hw_enc_clk_val_group setting_enc_clk_val_24[] = {
 /* For colordepth 10bits */
 static struct hw_enc_clk_val_group setting_enc_clk_val_30[] = {
 	{{HDMI_720x480i60_16x9, HDMI_720x480i60_4x3,
-	  HDMI_720x576i50_16x9, HDMI_720x576i50_4x3,
 	  HDMI_VIC_END},
 		5405400, 4, 4, 1, VID_PLL_DIV_6p25, 1, 2, -1, 2},
-	{{HDMI_720x576p50_16x9, HDMI_720x576p50_4x3,
-	  HDMI_720x480p60_16x9, HDMI_720x480p60_4x3,
+	{{HDMI_720x576i50_16x9, HDMI_720x576i50_4x3,
+	  HDMI_VIC_END},
+		5400000, 4, 4, 1, VID_PLL_DIV_6p25, 1, 2, -1, 2},
+	{{HDMI_720x480p60_16x9, HDMI_720x480p60_4x3,
 	  HDMI_VIC_END},
 		5405400, 4, 4, 1, VID_PLL_DIV_6p25, 1, 2, 2, -1},
+	{{HDMI_720x576p50_16x9, HDMI_720x576p50_4x3,
+	  HDMI_VIC_END},
+		5400000, 4, 4, 1, VID_PLL_DIV_6p25, 1, 2, 2, -1},
 	{{HDMI_1280x720p50_16x9,
 	  HDMI_1280x720p60_16x9,
 	  HDMI_VIC_END},
@@ -1027,13 +1101,17 @@ static struct hw_enc_clk_val_group setting_enc_clk_val_30[] = {
 /* For colordepth 12bits */
 static struct hw_enc_clk_val_group setting_enc_clk_val_36[] = {
 	{{HDMI_720x480i60_16x9, HDMI_720x480i60_4x3,
-	  HDMI_720x576i50_16x9, HDMI_720x576i50_4x3,
 	  HDMI_VIC_END},
 		3243240, 2, 4, 1, VID_PLL_DIV_7p5, 1, 2, -1, 2},
-	{{HDMI_720x576p50_16x9, HDMI_720x576p50_4x3,
-	  HDMI_720x480p60_16x9, HDMI_720x480p60_4x3,
+	{{HDMI_720x576i50_16x9, HDMI_720x576i50_4x3,
+	  HDMI_VIC_END},
+		3240000, 2, 4, 1, VID_PLL_DIV_7p5, 1, 2, -1, 2},
+	{{HDMI_720x480p60_16x9, HDMI_720x480p60_4x3,
 	  HDMI_VIC_END},
 		3243240, 2, 4, 1, VID_PLL_DIV_7p5, 1, 2, 2, -1},
+	{{HDMI_720x576p50_16x9, HDMI_720x576p50_4x3,
+	  HDMI_VIC_END},
+		3240000, 2, 4, 1, VID_PLL_DIV_7p5, 1, 2, 2, -1},
 	{{HDMI_1280x720p50_16x9,
 	  HDMI_1280x720p60_16x9,
 	  HDMI_VIC_END},
