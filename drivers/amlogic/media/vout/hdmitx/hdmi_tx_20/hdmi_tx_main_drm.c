@@ -57,6 +57,7 @@
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_info_global.h>
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_tx_ddc.h>
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_tx_module.h>
+#include <linux/amlogic/media/vout/hdmi_tx/hdmi_tx_ext.h>
 #include "hdmi_tx_video_mute.h"
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_config.h>
 #include "hw/tvenc_conf.h"
@@ -1510,13 +1511,8 @@ static ssize_t show_hdcp22_base(struct device *dev,
 
 void hdmitx_audio_mute_op(unsigned int flag)
 {
-	hdmitx_device.tx_aud_cfg = flag;
-	if (flag == 0)
-		hdmitx_device.hwop.cntlconfig(&hdmitx_device,
-					      CONF_AUDIO_MUTE_OP, AUDIO_MUTE);
-	else
-		hdmitx_device.hwop.cntlconfig(&hdmitx_device,
-					      CONF_AUDIO_MUTE_OP, AUDIO_UNMUTE);
+	hdmitx_device.hwop.cntlconfig(&hdmitx_device,
+				      CONF_AUDIO_SET_STATE, flag);
 }
 EXPORT_SYMBOL(hdmitx_audio_mute_op);
 
@@ -4989,13 +4985,12 @@ static int hdmitx_notify_callback_a(struct notifier_block *block,
 	int i, audio_check = 0;
 
 	struct rx_cap *prxcap = &hdmitx_device.rxcap;
-	struct snd_pcm_substream *substream =
-		(struct snd_pcm_substream *)para;
+	const struct aud_para *aud_param = para;
 	struct hdmitx_audpara *audio_param =
 		&hdmitx_device.cur_audio_param;
-	enum hdmi_audio_fs n_rate = aud_samp_rate_map(substream->runtime->rate);
+	enum hdmi_audio_fs n_rate = aud_samp_rate_map(aud_param->rate);
 	enum hdmi_audio_sampsize n_size =
-		aud_size_map(substream->runtime->sample_bits);
+		aud_size_map(aud_param->size);
 
 	hdmitx_device.audio_param_update_flag = 0;
 	hdmitx_device.audio_notify_flag = 0;
@@ -5016,9 +5011,9 @@ static int hdmitx_notify_callback_a(struct notifier_block *block,
 	}
 
 	if (audio_param->channel_num !=
-		(substream->runtime->channels - 1)) {
+		(aud_param->chs - 1)) {
 		audio_param->channel_num =
-		substream->runtime->channels - 1;
+		aud_param->chs - 1;
 		hdmitx_device.audio_param_update_flag = 1;
 	}
 	if (hdmitx_device.tx_aud_cfg == 2) {
@@ -5053,6 +5048,9 @@ static int hdmitx_notify_callback_a(struct notifier_block *block,
 		hdmitx_device.audio_param_update_flag = 0;
 		}
 	}
+
+	if (aud_param->fifo_rst)
+		hdmitx_device.hwop.cntlmisc(&hdmitx_device, MISC_AUDIO_RESET, 1);
 
 	return 0;
 }
@@ -5362,7 +5360,6 @@ static int hdmi_task_handle(void *data)
 		WQ_SYSFS | WQ_FREEZABLE, 0);
 	INIT_DELAYED_WORK(&hdmitx_device->work_cedst, hdmitx_cedst_process);
 
-	hdmitx_device->tx_aud_cfg = 1; /* default audio configure is on */
 
 	/*Direct Rander Management use another irq*/
 	if (hdmitx_device->drm_feature == 0)
@@ -5675,6 +5672,8 @@ static int amhdmitx_device_init(struct hdmitx_dev *hdmi_dev)
 	pr_info(SYS "Ver: %s\n", HDMITX_VER);
 
 	hdmi_dev->hdtx_dev = NULL;
+	/* Audio notifications can arrive before the HPD thread runs. */
+	hdmi_dev->tx_aud_cfg = 1;
 
 	hdmitx_device.physical_addr = 0xffff;
 	/* init para for NULL protection */

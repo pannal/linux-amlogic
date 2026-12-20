@@ -1861,13 +1861,8 @@ void hdmitx_audio_mute_op(unsigned int flag)
 	if (hdmitx_device.hdmi_init != 1)
 		return;
 
-	hdmitx_device.tx_aud_cfg = flag;
-	if (flag == 0)
-		hdmitx_device.hwop.cntlconfig(&hdmitx_device,
-			CONF_AUDIO_MUTE_OP, AUDIO_MUTE);
-	else
-		hdmitx_device.hwop.cntlconfig(&hdmitx_device,
-			CONF_AUDIO_MUTE_OP, AUDIO_UNMUTE);
+	hdmitx_device.hwop.cntlconfig(&hdmitx_device,
+		CONF_AUDIO_SET_STATE, flag);
 }
 EXPORT_SYMBOL(hdmitx_audio_mute_op);
 
@@ -6988,7 +6983,6 @@ static int hdmi_task_handle(void *data)
 		WQ_SYSFS | WQ_FREEZABLE, 0);
 	INIT_DELAYED_WORK(&hdmitx_device->work_cedst, hdmitx_cedst_process);
 
-	hdmitx_device->tx_aud_cfg = 1; /* default audio configure is on */
 
 	/* Initialise the cached colour before an HPD worker can program the link. */
 	info = hdmitx_get_current_vinfo();
@@ -7362,6 +7356,8 @@ static int amhdmitx_device_init(struct hdmitx_dev *hdmi_dev)
 	pr_info(SYS "Ver: %s\n", HDMITX_VER);
 
 	hdmi_dev->hdtx_dev = NULL;
+	/* Audio notifications can arrive before the HPD thread runs. */
+	hdmi_dev->tx_aud_cfg = 1;
 
 	hdmitx_device.physical_addr = 0xffff;
 	/* init para for NULL protection */
