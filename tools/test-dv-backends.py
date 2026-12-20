@@ -252,20 +252,84 @@ static void test_ll(void){
  m[70]=3;assert(!dv_new_metadata_valid(m,92));m[70]=2;be32(m+79,0xffffffff);assert(!dv_new_metadata_valid(m,92));assert(dv_new_ll_metadata(m,92,out)==-EINVAL);
  assert(dv_new_ll_metadata(m,70,out)==-EINVAL);assert(dv_new_ll_metadata(m,4097,out)==-EINVAL);
 }
+static void test_l5_output_mode(void)
+{
+ const struct vinfo_s hd={60,1,1920,1080},uhd={24,1,3840,2160},unknown={0};
+ const struct provider_active_area_req_s live={.valid=true,.top=280,.bottom=284,.left=8,.right=12};
+ struct md_reg_ipcore3 core={0};
+ u8 m[100]={0},saved[100],out[CORE_META_LENGTH];
+ /* L1, extended L5 and L9. Only the four BE16 offsets may change. */
+ m[70]=3;be32(m+71,3);m[75]=1;
+ build_level_5_data_from(m+79,280,283,8,13);
+ be32(m+79,9);m[92]=0xab;be32(m+93,2);m[97]=9;m[98]=0xcd;m[99]=0xef;
+ memcpy(saved,m,sizeof(m));
+ assert(prepare_dv_meta(&core,m,71)>0);
+ const struct {u32 w,h;const struct vinfo_s *mode;u16 left,right,top,bottom;} cases[]={
+  {3840,2160,&hd,4,7,140,142},
+  {3840,2160,&uhd,8,13,280,283},
+  {1920,1080,&uhd,16,26,560,566},
+  {1920,1080,&hd,8,13,280,283},
+  {3840,1600,&hd,4,7,140,142},
+  {3840,1600,&uhd,8,13,280,283},
+  {1440,1080,&uhd,16,26,560,566},
+  {1280,720,&hd,12,20,420,425},
+  {3840,2160,NULL,8,13,280,283},
+  {3840,2160,&unknown,8,13,280,283},
+  {0,1080,&uhd,8,13,280,283},
+  {0xffff,0xffff,&uhd,8,13,280,283},
+  {3840,2160,&hd,4,7,140,142},
+ };
+ for(size_t i=0;i<sizeof(cases)/sizeof(*cases);i++){
+  assert(source_meta_copy(m,sizeof(m),&core,NULL,false,cases[i].w,cases[i].h,cases[i].mode));
+  assert(reverse_dv_meta(out,&core)==sizeof(m));
+  assert(!memcmp(saved,m,sizeof(m)) && !memcmp(out+70,m+70,14) && !memcmp(out+92,m+92,8));
+  assert(get_unaligned_be16(out+84)==cases[i].left && get_unaligned_be16(out+86)==cases[i].right);
+  assert(get_unaligned_be16(out+88)==cases[i].top && get_unaligned_be16(out+90)==cases[i].bottom);
+ }
+ put_unaligned_be16(0xffff,m+88);
+ assert(source_meta_copy(m,sizeof(m),&core,NULL,true,1920,1080,&uhd));
+ assert(reverse_dv_meta(out,&core)==sizeof(m) && get_unaligned_be16(out+88)==0xffff);
+
+ /* Absent L5: append or insert ahead of L9. */
+ xbmc_detect_active_area=true;
+ m[70]=1;
+ assert(source_meta_copy(m,79,&core,&live,false,3840,2160,&hd));
+ assert(reverse_dv_meta(out,&core)==92 && out[83]==5 && get_unaligned_be16(out+88)==140);
+ m[70]=2;memcpy(m+79,m+93,7);
+ assert(source_meta_copy(m,86,&core,&live,false,3840,2160,&hd));
+ assert(reverse_dv_meta(out,&core)==99 && out[83]==5 && get_unaligned_be16(out+90)==142);
+ assert(!memcmp(out+92,m+79,7));
+
+ /* Substitute a zero block, then compose odd offsets before rounding. */
+ build_level_5_data_from(m+79,0,0,0,0);
+ assert(source_meta_copy(m,92,&core,&live,false,3840,2160,&hd));
+ assert(reverse_dv_meta(out,&core)==92 && get_unaligned_be16(out+84)==4);
+ xbmc_force_l5_override=xbmc_l5_override_additive=true;
+ xbmc_override_l5_top=279;
+ build_level_5_data_from(m+79,1,0,0,0);
+ assert(source_meta_copy(m,92,&core,NULL,false,3840,1602,&hd));
+ assert(reverse_dv_meta(out,&core)==92 && get_unaligned_be16(out+88)==140);
+ xbmc_meta_level_5_subt=dolby_vision_subtitles=true;
+ assert(source_meta_copy(m,92,&core,NULL,false,1920,1080,&uhd));
+ assert(reverse_dv_meta(out,&core)==92 && is_level_5_all_zero(out+79));
+ xbmc_meta_level_5_subt=dolby_vision_subtitles=false;
+ xbmc_force_l5_override=xbmc_l5_override_additive=xbmc_detect_active_area=false;
+ xbmc_override_l5_top=0;
+}
 static void test_source_copy(void){
  unsigned char m[4096]={0},out[CORE_META_LENGTH]={0};struct md_reg_ipcore3 core={0};
  m[70]=2;be32(m+71,3);m[75]=1;be32(m+79,8);m[83]=5;m[85]=2;m[87]=4;m[89]=6;m[91]=8;
- assert(dv_new_metadata_valid((char*)m,92));prepare_dv_meta(&core,m,71);source_meta_copy(m,92,&core,NULL,false);
+ assert(dv_new_metadata_valid((char*)m,92));prepare_dv_meta(&core,m,71);source_meta_copy(m,92,&core,NULL,false,0,0,NULL);
  assert(reverse_dv_meta(out,&core)==92);assert(!memcmp(m+71,out+71,21));
  xbmc_detect_active_area=true;xbmc_force_l5_override=true;xbmc_l5_override_additive=true;xbmc_override_l5_top=10;xbmc_override_l5_bottom=20;xbmc_override_l5_left=30;xbmc_override_l5_right=40;
- prepare_dv_meta(&core,m,71);source_meta_copy(m,92,&core,NULL,false);assert(reverse_dv_meta(out,&core)==92);assert(out[85]==32&&out[87]==44&&out[89]==16&&out[91]==28);
- dolby_vision_xbmc_osd=true;xbmc_meta_level_5_osdst=true;prepare_dv_meta(&core,m,71);source_meta_copy(m,92,&core,NULL,false);reverse_dv_meta(out,&core);for(int i=84;i<92;i++)assert(!out[i]);
+ prepare_dv_meta(&core,m,71);source_meta_copy(m,92,&core,NULL,false,0,0,NULL);assert(reverse_dv_meta(out,&core)==92);assert(out[85]==32&&out[87]==44&&out[89]==16&&out[91]==28);
+ dolby_vision_xbmc_osd=true;xbmc_meta_level_5_osdst=true;prepare_dv_meta(&core,m,71);source_meta_copy(m,92,&core,NULL,false,0,0,NULL);reverse_dv_meta(out,&core);for(int i=84;i<92;i++)assert(!out[i]);
  dolby_vision_xbmc_osd=false;xbmc_meta_level_5_osdst=false;xbmc_detect_active_area=false;xbmc_force_l5_override=false;xbmc_l5_override_additive=false;
- memset(m,0,sizeof(m));m[70]=1;be32(m+71,CORE_META_LENGTH-76);m[75]=1;assert(dv_new_metadata_valid((char*)m,CORE_META_LENGTH));prepare_dv_meta(&core,m,71);struct md_reg_ipcore3 saved=core;source_meta_copy(m,CORE_META_LENGTH,&core,NULL,false);assert(!memcmp(&core,&saved,sizeof(core)));
+ memset(m,0,sizeof(m));m[70]=1;be32(m+71,CORE_META_LENGTH-76);m[75]=1;assert(dv_new_metadata_valid((char*)m,CORE_META_LENGTH));prepare_dv_meta(&core,m,71);struct md_reg_ipcore3 saved=core;source_meta_copy(m,CORE_META_LENGTH,&core,NULL,false,0,0,NULL);assert(!memcmp(&core,&saved,sizeof(core)));
  /* Prepending L5 must recheck the following block against reduced capacity. */
- memset(m,0,sizeof(m));m[70]=2;be32(m+71,3);m[75]=1;be32(m+79,CORE_META_LENGTH-84);m[83]=7;assert(dv_new_metadata_valid((char*)m,CORE_META_LENGTH));source_meta_copy(m,CORE_META_LENGTH,&core,NULL,false);assert(!memcmp(&core,&saved,sizeof(core)));
+ memset(m,0,sizeof(m));m[70]=2;be32(m+71,3);m[75]=1;be32(m+79,CORE_META_LENGTH-84);m[83]=7;assert(dv_new_metadata_valid((char*)m,CORE_META_LENGTH));source_meta_copy(m,CORE_META_LENGTH,&core,NULL,false,0,0,NULL);assert(!memcmp(&core,&saved,sizeof(core)));
  /* Incomplete trailing input and short L5 preserve the generated packet. */
- m[70]=1;source_meta_copy(m,80,&core,NULL,false);assert(!memcmp(&core,&saved,sizeof(core)));be32(m+79,7);m[83]=5;source_meta_copy(m,91,&core,NULL,false);assert(!memcmp(&core,&saved,sizeof(core)));
+ m[70]=1;source_meta_copy(m,80,&core,NULL,false,0,0,NULL);assert(!memcmp(&core,&saved,sizeof(core)));be32(m+79,7);m[83]=5;source_meta_copy(m,91,&core,NULL,false,0,0,NULL);assert(!memcmp(&core,&saved,sizeof(core)));
  assert(prepare_dv_meta(NULL,m,71)==-EINVAL);assert(prepare_dv_meta(&core,NULL,71)==-EINVAL);assert(prepare_dv_meta(&core,m,0)==-EINVAL);assert(prepare_dv_meta(&core,m,CORE_META_LENGTH+1)==-EINVAL);
  saved=core;core.raw_metadata[0]=70<<8;assert(!reverse_dv_meta(out,&core));core=saved;core.size=513;assert(!reverse_dv_meta(out,&core));core=saved;
  /* A live area supplies missing L5 in standard DV. */
@@ -273,12 +337,12 @@ static void test_source_copy(void){
  const u8 offsets[]={0,4,0,8,0,12,0,20};
  memset(m,0,sizeof(m));m[70]=1;be32(m+71,6);m[75]=1;
  xbmc_detect_active_area=true;
- source_meta_copy(m,82,&core,&area,false);
+ source_meta_copy(m,82,&core,&area,false,0,0,NULL);
  assert(reverse_dv_meta(out,&core)==95 && out[70]==2 && out[86]==5);
  assert(!memcmp(out+87,offsets,sizeof(offsets)));
  xbmc_detect_active_area=false;
  /* Wider source metadata is bounded by the real Core3 packet capacity. */
- memset(m,0,sizeof(m));m[70]=1;be32(m+71,1000);m[75]=1;source_meta_copy(m,1076,&core,NULL,false);assert(reverse_dv_meta(out,&core)==1089&&out[70]==2);
+ memset(m,0,sizeof(m));m[70]=1;be32(m+71,1000);m[75]=1;source_meta_copy(m,1076,&core,NULL,false,0,0,NULL);assert(reverse_dv_meta(out,&core)==1089&&out[70]==2);
 
 }
 /* Packed parser records, with a different tag for each trim target. */
@@ -477,7 +541,7 @@ static void test_cmv4_routes(void)
    assert(run(true, &s) == 0);
    assert(cp_seen_md == dv_new_md && cp_seen_md_len == source.size);
    assert(prepare_dv_meta(&s.md_reg3, base, sizeof(base)) > 0);
-   source_meta_copy((u8 *)dv_new_md, dv_new_md_size, &s.md_reg3, NULL,false);
+   source_meta_copy((u8 *)dv_new_md, dv_new_md_size, &s.md_reg3, NULL,false,0,0,NULL);
    standard.data[0] = base[0];
    assert(reverse_dv_meta(out, &s.md_reg3) == standard.size);
    assert(!memcmp(out, standard.data, standard.size));
@@ -502,10 +566,10 @@ static void test_source_header(void){
  lib[70]=0;for(int i=0;i<70;++i)m[i]=0x80+i;m[62]=0;
  m[70]=2;be32(m+71,3);m[75]=1;be32(m+79,8);m[83]=5;
  for(int header=0;header<2;++header){
-  prepare_dv_meta(&core,lib,71);assert(source_meta_copy(m,92,&core,NULL,header));assert(reverse_dv_meta(out,&core)==92);
+  prepare_dv_meta(&core,lib,71);assert(source_meta_copy(m,92,&core,NULL,header,0,0,NULL));assert(reverse_dv_meta(out,&core)==92);
   for(int i=0;i<70;++i)assert(out[i]==(header&&i==62?1:header&&i>=2&&i<64?m[i]:lib[i]));
-  saved=core;assert(!source_meta_copy(m,91,&core,NULL,header));assert(!memcmp(&core,&saved,sizeof(core)));
-  assert(!source_meta_copy(m,70,&core,NULL,header));assert(!memcmp(&core,&saved,sizeof(core)));
+  saved=core;assert(!source_meta_copy(m,91,&core,NULL,header,0,0,NULL));assert(!memcmp(&core,&saved,sizeof(core)));
+  assert(!source_meta_copy(m,70,&core,NULL,header,0,0,NULL));assert(!memcmp(&core,&saved,sizeof(core)));
  }
 }
 /* The library works on its own registers; a failed call keeps the patched ones. */
@@ -545,7 +609,7 @@ static void test_quiescence(void){
  assert(!pthread_join(call,NULL)&&!pthread_join(unreg,NULL));assert(unreg_done&&!p_funcs_new&&!dv_new_backend_available&&!new_owner.refs&&!old_owner.refs&&!dv_new_legacy_ref&&!dv_context_new&&!dv_new_parser_ready);
  assert(unregister_dv_functions_multi()==0);metadata_parser=NULL;assert(unregister_dv_functions()==0);assert(!p_funcs_stb&&!module_installed&&!ko_info);
 }
-int main(void){setup();test_registration();test_routes();test_raw();test_ll();test_source_copy();test_source_header();test_cp();test_cp_restores();test_cmv4_routes();test_sdr_metadata();test_quiescence();puts("PASS: extracted routing/raw/LL/L5/CMv4 metadata, SDR controls and L1 diagnostics, CP rollback, registration ownership and whole-transaction unregister quiescence");return 0;}
+int main(void){setup();test_registration();test_routes();test_raw();test_ll();test_l5_output_mode();test_source_copy();test_source_header();test_cp();test_cp_restores();test_cmv4_routes();test_sdr_metadata();test_quiescence();puts("PASS: extracted routing/raw/LL/L5/CMv4 metadata, SDR controls and L1 diagnostics, CP rollback, registration ownership and whole-transaction unregister quiescence");return 0;}
 '''
 observation=driver[driver.index('static DEFINE_SPINLOCK(dv_backend_lock);'):driver.index('EXPORT_SYMBOL(dolby_vision_backend_reset)')]
 combined=preamble+public+private+abi+area_request+globals_+observation+services+transport+boost+helpers+format_helpers+''.join(function(n) for n in ['register_dv_functions','unregister_dv_functions','register_dv_functions_multi','unregister_dv_functions_multi','dolby_vision_parse_metadata'])+tests
@@ -553,6 +617,8 @@ flags=['-std=gnu11','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function
 variants=[('production',combined)]
 if a.negative_controls:
     mutations=[
+      ('unscaled_l5','offset = (offset * dst + src / 2) / src;', '/* leave in source pixels */'),
+      ('wrong_l5_axis','dst_w * h <= dst_h * w','dst_w * h >= dst_h * w'),
       ('ignored_new_sdr','if (READ_ONCE(xbmc_dv_vp) || !size)','if (use_new || READ_ONCE(xbmc_dv_vp) || !size)'),
       ('misplaced_l1','memcpy(dst + used, block, len);','memcpy(dst + used, md + used, len);'),
       ('wrong_l1_peak','get_unaligned_be16(payload + 2)','get_unaligned_be16(payload + 1)'),

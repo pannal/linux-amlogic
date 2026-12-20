@@ -6222,6 +6222,42 @@ static bool source_has_level_5(const u8 *block, size_t size)
 	return false;
 }
 
+/*
+ * L5 and Kodi's padding are in source pixels. Scale only the finished
+ * output block, after composition and suppression. Aspect fit uses the
+ * limiting axis: 3840x1600 plus 280-line bars still fills a 2160p mode.
+ */
+static void scale_level_5_data(u8 *block, u32 w, u32 h,
+			       const struct vinfo_s *vinfo)
+{
+	u32 dst_w, dst_h, src, dst, i;
+
+	if (!vinfo || !w || !h || w >= 0xffff || h >= 0xffff)
+		return;
+	dst_w = vinfo->width;
+	dst_h = vinfo->height;
+	if (!dst_w || !dst_h || dst_w >= 0xffff || dst_h >= 0xffff)
+		return;
+
+	if (dst_w * h <= dst_h * w) {
+		src = w;
+		dst = dst_w;
+	} else {
+		src = h;
+		dst = dst_h;
+	}
+	if (src == dst)
+		return;
+
+	/* All factors fit in 16 bits. Round once and saturate on upscale. */
+	for (i = 5; i < LEVEL_5_LENGTH; i += 2) {
+		u32 offset = get_unaligned_be16(block + i);
+
+		offset = (offset * dst + src / 2) / src;
+		put_unaligned_be16(offset > 0xffff ? 0xffff : offset, block + i);
+	}
+}
+
 // replace core register format meta levels in core_meta with orig meta from source.
 // source_header: also describe the signal with the source's own fields and matrices.
 static inline bool source_meta_copy(
@@ -6229,7 +6265,7 @@ static inline bool source_meta_copy(
   size_t orig_meta_size,
   struct md_reg_ipcore3 *core_meta,
   const struct provider_active_area_req_s *area,
-  bool source_header)
+  bool source_header, u32 w, u32 h, const struct vinfo_s *vinfo)
 {
   if (!orig_meta_buffer || !core_meta) {
     pr_err("source_meta_copy: Invalid input parameters (null pointers)\n");
@@ -6310,6 +6346,7 @@ static inline bool source_meta_copy(
       if (remaining_space < LEVEL_5_LENGTH || num_levels == 255)
         return false;
       build_level_5_data_select(combo_index, area);
+      scale_level_5_data(combo_index, w, h, vinfo);
       combo_index += LEVEL_5_LENGTH;
       combo_meta_size += LEVEL_5_LENGTH;
       remaining_space -= LEVEL_5_LENGTH;
@@ -6366,6 +6403,7 @@ static inline bool source_meta_copy(
           }
         }
         if (substituted) {
+          scale_level_5_data(combo_index, w, h, vinfo);
           combo_index += LEVEL_5_LENGTH;
           combo_meta_size += LEVEL_5_LENGTH;
           remaining_space -= LEVEL_5_LENGTH;
@@ -6376,6 +6414,8 @@ static inline bool source_meta_copy(
         }
       }
       memcpy(combo_index, orig_index, level_size);
+      if (level == 5)
+        scale_level_5_data(combo_index, w, h, vinfo);
       combo_index += level_size;
       combo_meta_size += level_size;
       remaining_space -= level_size;
@@ -6418,6 +6458,7 @@ static inline bool source_meta_copy(
     if (remaining_space < LEVEL_5_LENGTH || num_levels == 255)
       return false;
     build_level_5_data_select(combo_index, area);
+    scale_level_5_data(combo_index, w, h, vinfo);
     combo_index += LEVEL_5_LENGTH;
     combo_meta_size += LEVEL_5_LENGTH;
     num_levels++;
@@ -7320,7 +7361,8 @@ static int dv_parse_metadata_internal(struct vframe_s *vf,
 				reversed_meta_buffer, use_new, display_led, flag);
 			if (!source_meta_copy(film, film_size,
 					&new_dovi_setting.md_reg3,
-					live_l5 ? &area : NULL, film_format) &&
+					live_l5 ? &area : NULL, film_format,
+					w, h, vinfo) &&
 			    film_format) {
 				/* The TV would decode the film's format as IPT. */
 				dv_lib_restore(&new_dovi_setting);
