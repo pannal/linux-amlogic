@@ -41,6 +41,11 @@
 #define HW          "hw: "
 #define REG         "reg: "
 
+struct hdmitx_dev;
+bool hdmitx_hpd_claim(struct hdmitx_dev *hdev, unsigned int *generation);
+bool hdmitx_hpd_current(struct hdmitx_dev *hdev, unsigned int generation,
+			bool publish);
+
 int hdmitx_hpd_hw_op_gxbb(enum hpd_op cmd);
 int read_hpd_gpio_gxbb(void);
 int hdmitx_ddc_hw_op_gxbb(enum ddc_op cmd);

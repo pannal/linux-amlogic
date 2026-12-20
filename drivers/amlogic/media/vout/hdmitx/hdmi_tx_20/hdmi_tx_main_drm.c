@@ -5070,7 +5070,8 @@ void hdmi_tx_edid_proc(unsigned char *edid)
 	hdmitx_edid_buf_compare_print(hdev);
 }
 
-static void hdmitx_get_edid(struct hdmitx_dev *hdev)
+static bool hdmitx_get_edid_checked(struct hdmitx_dev *hdev,
+				    const unsigned int *generation)
 {
 	unsigned int num;
 	unsigned long flags = 0;
@@ -5096,7 +5097,11 @@ static void hdmitx_get_edid(struct hdmitx_dev *hdev)
 	}
 	/* If EDID is not correct at first time, then retry */
 	if (!check_dvi_hdmi_edid_valid(hdev->EDID_buf)) {
+		if (generation && !hdmitx_hpd_current(hdev, *generation, false))
+			goto stale;
 		msleep(100);
+		if (generation && !hdmitx_hpd_current(hdev, *generation, false))
+			goto stale;
 		/* start reading edid second time */
 		hdev->hwop.cntlddc(hdev, DDC_EDID_READ_DATA, 0);
 		hdev->hwop.cntlddc(hdev, DDC_EDID_GET_DATA, 1);
@@ -5106,6 +5111,11 @@ static void hdmitx_get_edid(struct hdmitx_dev *hdev)
 			hdev->hwop.cntlddc(hdev, DDC_EDID_GET_DATA, 1);
 		}
 	}
+	/* Probe and resume can run before any HPD interrupt. Only a
+	 * hotplug read belongs to a debounced IRQ generation.
+	 */
+	if (generation && !hdmitx_hpd_current(hdev, *generation, false))
+		goto stale;
 	spin_lock_irqsave(&hdev->edid_spinlock, flags);
 	hdmitx_edid_clear(hdev);
 	hdmitx_edid_parse(hdev);
@@ -5116,8 +5126,20 @@ static void hdmitx_get_edid(struct hdmitx_dev *hdev)
 		memset(dv, 0, sizeof(struct dv_info));
 	}
 	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	if (generation && !hdmitx_hpd_current(hdev, *generation, false))
+		goto stale;
 	hdmitx_edid_buf_compare_print(hdev);
 	mutex_unlock(&getedid_mutex);
+	return true;
+
+stale:
+	mutex_unlock(&getedid_mutex);
+	return false;
+}
+
+static void hdmitx_get_edid(struct hdmitx_dev *hdev)
+{
+	hdmitx_get_edid_checked(hdev, NULL);
 }
 
 static void hdmitx_rxsense_process(struct work_struct *work)
@@ -5161,17 +5183,18 @@ EXPORT_SYMBOL(is_tv_changed);
 
 static void hdmitx_hpd_plugin_handler(struct work_struct *work)
 {
+	unsigned int generation;
 	char bksv_buf[5];
 	struct vinfo_s *info = NULL;
 	struct hdmitx_dev *hdev = container_of((struct delayed_work *)work,
 		struct hdmitx_dev, work_hpd_plugin);
 
 	mutex_lock(&setclk_mutex);
+	if (!hdmitx_hpd_claim(hdev, &generation))
+		goto out;
+	if (!hdmitx_hpd_current(hdev, generation, false))
+		goto stale;
 	hdev->already_used = 1;
-	if (!(hdev->hdmitx_event & (HDMI_TX_HPD_PLUGIN))) {
-		mutex_unlock(&setclk_mutex);
-		return;
-	}
 	if (hdev->rxsense_policy) {
 		cancel_delayed_work(&hdev->work_rxsense);
 		queue_delayed_work(hdev->rxsense_wq, &hdev->work_rxsense, 0);
@@ -5179,11 +5202,12 @@ static void hdmitx_hpd_plugin_handler(struct work_struct *work)
 	pr_info(SYS "plugin\n");
 	if (hdev->chip_type >= MESON_CPU_ID_G12A)
 		hdev->hwop.cntlmisc(hdev, MISC_I2C_RESET, 0);
-	hdev->hdmitx_event &= ~HDMI_TX_HPD_PLUGIN;
 	/* start reading E-EDID */
 	if (hdev->repeater_tx)
 		rx_repeat_hpd_state(1);
-	hdmitx_get_edid(hdev);
+	if (!hdmitx_get_edid_checked(hdev, &generation) ||
+	    !hdmitx_hpd_current(hdev, generation, false))
+		goto stale;
 	hdev->cedst_policy = hdev->cedst_en & hdev->rxcap.scdc_present;
 	hdmi_physical_size_update(hdev);
 	if (hdev->rxcap.ieeeoui != HDMI_IEEEOUI)
@@ -5207,10 +5231,13 @@ static void hdmitx_hpd_plugin_handler(struct work_struct *work)
 		rx_set_receive_hdcp(bksv_buf, 1, 1, 0, 0);
 	}
 
+	if (!hdmitx_hpd_current(hdev, generation, false))
+		goto stale;
 	info = hdmitx_get_current_vinfo();
 	if (info && (info->mode == VMODE_HDMI))
 		hdmitx_set_audio(hdev, &hdev->cur_audio_param);
-	hdev->hpd_state = 1;
+	if (!hdmitx_hpd_current(hdev, generation, true))
+		goto stale;
 	hdmitx_notify_hpd(hdev->hpd_state,
 			  hdev->edid_parsing ?
 			  hdev->edid_ptr : NULL);
@@ -5222,6 +5249,12 @@ static void hdmitx_hpd_plugin_handler(struct work_struct *work)
 	cancel_delayed_work(&hdev->work_cedst);
 	if (hdev->cedst_policy)
 		queue_delayed_work(hdev->cedst_wq, &hdev->work_cedst, 0);
+	return;
+
+stale:
+	pr_info(SYS "discard stale plugin generation %u\n", generation);
+out:
+	mutex_unlock(&setclk_mutex);
 }
 
 static void clear_rx_vinfo(struct hdmitx_dev *hdev)
@@ -5240,7 +5273,7 @@ static void hdmitx_hpd_plugout_handler(struct work_struct *work)
 		struct hdmitx_dev, work_hpd_plugout);
 
 	mutex_lock(&setclk_mutex);
-	if (!(hdev->hdmitx_event & (HDMI_TX_HPD_PLUGOUT))) {
+	if (!hdmitx_hpd_claim(hdev, NULL)) {
 		mutex_unlock(&setclk_mutex);
 		return;
 	}
@@ -5255,7 +5288,6 @@ static void hdmitx_hpd_plugout_handler(struct work_struct *work)
 	pr_info(SYS "plugout\n");
 	if (!!(hdev->hwop.cntlmisc(hdev, MISC_HPD_GPI_ST, 0))) {
 		pr_info(SYS "hpd gpio high\n");
-		hdev->hdmitx_event &= ~HDMI_TX_HPD_PLUGOUT;
 		mutex_unlock(&setclk_mutex);
 		return;
 	}
@@ -5270,7 +5302,6 @@ static void hdmitx_hpd_plugout_handler(struct work_struct *work)
 	hdev->hwop.cntlddc(hdev, DDC_HDCP_OP, HDCP14_OFF);
 	hdev->hwop.cntlddc(hdev, DDC_HDCP_SET_TOPO_INFO, 0);
 	hdev->hwop.cntlmisc(hdev, MISC_TMDS_PHY_OP, TMDS_PHY_DISABLE);
-	hdev->hdmitx_event &= ~HDMI_TX_HPD_PLUGOUT;
 	hdev->hwop.cntlmisc(hdev, MISC_ESM_RESET, 0);
 	clear_rx_vinfo(hdev);
 	rx_edid_physical_addr(0, 0, 0, 0);

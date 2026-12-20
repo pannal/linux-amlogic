@@ -36,9 +36,9 @@ auto = body('static int set_disp_mode_auto_locked(void)\n{')
 assert auto.index('const unsigned int gen = READ_ONCE(hdmitx_wake_gen);') < auto.index('hdmitx_set_display(hdev, vic);')
 assert auto.index('if (ret >= 0) {') < auto.index('hdmitx_setup_gen = gen;') < auto.index('if (hdev->cur_VIC == HDMI_Unknown) {')
 plugin = body('static void hdmitx_hpd_plugin_handler(struct work_struct *work)\n{')
-order = ['if (!(hdev->hdmitx_event & (HDMI_TX_HPD_PLUGIN)))', 'mutex_lock(&setclk_mutex);',
-         'hdev->hdmitx_event &= ~HDMI_TX_HPD_PLUGIN;', 'hdmitx_get_edid(hdev);',
-         'set_disp_mode_auto_locked();', 'mutex_unlock(&setclk_mutex);']
+order = ['mutex_lock(&setclk_mutex);', 'hdmitx_hpd_claim(hdev, &generation)',
+         'hdmitx_get_edid_checked(hdev, &generation)', 'set_disp_mode_auto_locked();',
+         'hdmitx_hpd_current(hdev, generation, true)', 'mutex_unlock(&setclk_mutex);']
 assert [plugin.index(s) for s in order] == sorted(plugin.index(s) for s in order)
 early = body('static void hdmitx_early_suspend(struct early_suspend *h)\n{')
 assert 'phdmi->ready = 0;' in early and 'phdmi->cur_VIC = HDMI_Unknown;' in early

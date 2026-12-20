@@ -17,10 +17,34 @@ parser.add_argument('--sanitize', action='store_true')
 args = parser.parse_args()
 source = (args.source_file or args.source_root /
           'drivers/amlogic/media/vout/hdmitx/hdmi_tx_20/hw/hdmi_tx_hw.c').read_text()
-start = source.index('static irqreturn_t intr_handler(')
-irq = source[start:source.index('\n}', start) + 2]
+start = source.index('static DEFINE_SPINLOCK(hpd_event_lock);')
+irq = source[start:source.index('\n}', source.index('static irqreturn_t intr_handler(')) + 2]
 start = source.index('\tcase MISC_TRIGGER_HPD:')
 trigger = source[start:source.index('\n\tcase ', start + 1)]
+
+# Exercise the real decision points around the sleeping calls. Stub the
+# payload of each stage, preserving the guards and stale/out exits.
+tx = args.source_root / 'drivers/amlogic/media/vout/hdmitx/hdmi_tx_20'
+def section(text, first, last):
+    i = text.index(first)
+    return text[i:text.index(last, i)]
+
+
+for variant in ('hdmi_tx_main.c', 'hdmi_tx_main_drm.c'):
+    main = (tx / variant).read_text()
+    read = section(main, 'static bool hdmitx_get_edid_checked(', 'static void hdmitx_get_edid(')
+    assert read.index('DDC_EDID_GET_DATA, 1') < read.rindex('if (generation &&', 0, read.index('hdmitx_edid_parse('))
+    assert read.index('hdmitx_edid_parse(') < read.rindex('if (generation &&') < read.index('hdmitx_edid_buf_compare_print(')
+    worker = section(main, 'static void hdmitx_hpd_plugin_handler(struct work_struct *work)\n{', 'static void clear_rx_vinfo(')
+    assert worker.index('mutex_lock(&setclk_mutex)') < worker.index('hdmitx_hpd_claim(hdev, &generation)')
+    assert worker.index('hdmitx_set_audio(') < worker.index('hdmitx_hpd_current(hdev, generation, true)') < worker.index('hdmitx_notify_hpd(')
+    if variant == 'hdmi_tx_main.c':
+        assert read.rindex('if (generation &&') < read.index('hdmitx_event_notify(')
+        before_mode = section(worker, 'if (!hdmitx_get_edid_checked(', 'hdev->cedst_policy =')
+        modeset = section(worker[worker.index('spin_unlock_irqrestore'):], 'if (!hdmitx_hpd_current(', 'info = hdmitx_get_current_vinfo();')
+        publish = section(worker, 'if (!hdmitx_hpd_current(hdev, generation, true))', 'hdmitx_notify_hpd(')
+        stale = section(worker, 'stale:', 'cancel_delayed_work(&hdev->work_cedst);')
+
 
 fixture = r'''
 #include <assert.h>
@@ -110,6 +134,18 @@ static bool queue_delayed_work(void *wq, int *work, int delay) {
                   work == &device.work_hpd_plugout ? 2 : 4;
     delays[queues++] = delay; return true;
 }
+static unsigned long jiffies, timer;
+#define DEFINE_SPINLOCK(name) int name
+#define spin_lock(ptr) do { CHECK(!*(ptr)); *(ptr) = 1; } while (0)
+#define spin_unlock(ptr) do { CHECK(*(ptr)); *(ptr) = 0; } while (0)
+#define spin_lock_irqsave(ptr, f) do { (f) = 0; spin_lock(ptr); } while (0)
+#define spin_unlock_irqrestore(ptr, f) do { (void)(f); spin_unlock(ptr); } while (0)
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+static bool mod_delayed_work(void *wq, int *work, int delay) {
+    CHECK(work == &device.work_hpd_plugin);
+    timer = jiffies + delay;
+    return queue_delayed_work(wq, work, delay);
+}
 @IRQ@
 static int inject(struct hdmitx_dev *hdev, unsigned argv) {
     switch (MISC_TRIGGER_HPD) {
@@ -123,6 +159,94 @@ static void reset(void) {
     acks = samples = phy_queries = bandgap = queues = writes = logs = 0;
     earc = -1; top = 0; phy = 2; pad = 4; mux = 0x100; filter = 0xa0a0;
     memset(messages, 0, sizeof(messages));
+}
+static void edge(bool high) {
+    acks = writes = queues = logs = 0;
+    top = high ? 2 : 4;
+    phy = high ? 2 : 0;
+    pad = high ? 4 : 0;
+    CHECK(intr_handler(0, &device) == IRQ_HANDLED);
+}
+static int inject_at, modes, audio, published;
+static bool hdmitx_get_edid_checked(struct hdmitx_dev *hdev, unsigned *generation) {
+    if (inject_at == 1) { edge(false); edge(true); }
+    return hdmitx_hpd_current(hdev, *generation, false);
+}
+static void set_disp_mode_auto_locked(void) {
+    modes++;
+    if (inject_at == 2) { edge(false); edge(true); }
+    device.ready = 1;
+}
+static void plugin(struct hdmitx_dev *hdev) {
+    unsigned generation;
+    if (!hdmitx_hpd_claim(hdev, &generation))
+        goto out;
+    @BEFORE_MODE@
+    @MODESET@
+    audio++;
+    if (inject_at == 3) { edge(false); edge(true); }
+    @PUBLISH@
+    published++;
+    return;
+@STALE@
+out:
+    return;
+}
+static void plugin_cases(void) {
+    for (int phase = 1; phase <= 3; phase++) {
+        reset();
+        device.hpd_state = 0;
+        modes = audio = published = 0;
+        inject_at = phase;
+        edge(true);
+        jiffies = timer;
+        plugin(&device);
+        CHECK(!device.ready && !device.hpd_state && !published);
+        CHECK(modes == (phase >= 2) && audio == (phase >= 3));
+        CHECK(device.hdmitx_event & HDMI_TX_HPD_PLUGIN);
+        inject_at = 0;
+        plugin(&device);
+        CHECK(!published);
+        jiffies = timer;
+        plugin(&device);
+        CHECK(device.ready && device.hpd_state && published == 1);
+    }
+}
+static void bounce(void) {
+    unsigned gen = 0;
+    reset();
+    device.hpd_state = 0;
+    jiffies = ~0UL - HZ / 2;
+    edge(true);
+    jiffies += HZ / 2 - 1;
+    edge(false);
+    edge(true);
+    jiffies++;
+    CHECK(timer == jiffies + HZ / 2 - 1);
+    CHECK(!hdmitx_hpd_claim(&device, &gen));
+    CHECK(!hdmitx_hpd_claim(&device, NULL));
+    jiffies = timer;
+    CHECK(hdmitx_hpd_claim(&device, &gen));
+    CHECK(!hdmitx_hpd_claim(&device, &gen));
+    CHECK(hdmitx_hpd_current(&device, gen, false));
+    CHECK(!device.hpd_state);
+    edge(false);
+    CHECK(!hdmitx_hpd_current(&device, gen, true));
+    edge(true);
+    CHECK(!hdmitx_hpd_current(&device, gen, true));
+    CHECK(!device.hpd_state);
+    jiffies = timer;
+    CHECK(hdmitx_hpd_claim(&device, &gen));
+    device.hpd_lock = 1;
+    CHECK(!hdmitx_hpd_current(&device, gen, true));
+    device.hpd_lock = 0;
+    phy = 0;
+    CHECK(!hdmitx_hpd_current(&device, gen, true));
+    phy = 2;
+    CHECK(hdmitx_hpd_current(&device, gen, true) && device.hpd_state);
+    edge(false);
+    CHECK(hdmitx_hpd_claim(&device, NULL));
+    CHECK(!hdmitx_hpd_claim(&device, NULL));
 }
 int main(void) {
     int chip, lock, level;
@@ -184,10 +308,14 @@ int main(void) {
             CHECK(strstr(messages[0], "caller="));
         }
     }
+    bounce();
+    plugin_cases();
     printf("%d production-body cases, %d checks passed\n", cases, checks);
 }
 '''
 fixture = fixture.replace('@IRQ@', irq).replace('@TRIGGER@', trigger)
+fixture = fixture.replace('@BEFORE_MODE@', before_mode).replace('@MODESET@', modeset)
+fixture = fixture.replace('@PUBLISH@', publish).replace('@STALE@', stale)
 with tempfile.TemporaryDirectory(prefix='hdmitx-hpd-') as temporary:
     work = Path(temporary)
     (work / 'test.c').write_text(fixture)

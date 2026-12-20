@@ -28,7 +28,7 @@ assert vsif.index('hdmitx_queue_dv_reconnect(hdev);') < vsif.rindex('spin_unlock
 assert vsif.index('if (hdev->ready == 0)') < vsif.index('hdmitx_queue_dv_reconnect(hdev);')
 plugin_start = source.index('static void hdmitx_hpd_plugin_handler(struct work_struct *work)\n{')
 plugin = source[plugin_start:source.index('static void clear_rx_vinfo', plugin_start)]
-assert plugin.index('hdmitx_get_edid(hdev);') < plugin.index('hdmitx_dv_reconnect_allowed(hdev)') < plugin.index('set_disp_mode_auto_locked();')
+assert plugin.index('hdmitx_get_edid_checked(hdev, &generation)') < plugin.index('hdmitx_dv_reconnect_allowed(hdev)') < plugin.index('set_disp_mode_auto_locked();')
 for name in ['hdmitx_early_suspend', 'hdmitx_reboot_notifier', 'amhdmitx_remove']:
     begin = source.index(name + '(')
     body = source[begin:source.index('\n}', begin)]

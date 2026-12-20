@@ -652,6 +652,54 @@ static void hdmitx_phy_bandgap_en(struct hdmitx_dev *hdev)
 	}
 }
 
+/* One legacy transmitter. Never hold this lock across DDC or callbacks.
+ * A fall followed by a rise invalidates a read even if the pin is high
+ * again by the time the read completes.
+ */
+static DEFINE_SPINLOCK(hpd_event_lock);
+static unsigned int hpd_generation;
+static unsigned long hpd_debounce_until;
+
+/* Both workers claim their event under setclk_mutex. A worker already
+ * waiting for that mutex must not consume a newer rise before its timer.
+ * The plugout worker needs no EDID generation.
+ */
+bool hdmitx_hpd_claim(struct hdmitx_dev *hdev, unsigned int *generation)
+{
+	unsigned long flags;
+	unsigned int bit = generation ? HDMI_TX_HPD_PLUGIN : HDMI_TX_HPD_PLUGOUT;
+	bool pending;
+
+	spin_lock_irqsave(&hpd_event_lock, flags);
+	pending = (hdev->hdmitx_event & bit) &&
+		  (!generation || time_after_eq(jiffies, hpd_debounce_until));
+	if (pending) {
+		hdev->hdmitx_event &= ~bit;
+		if (generation)
+			*generation = hpd_generation;
+	}
+	spin_unlock_irqrestore(&hpd_event_lock, flags);
+	return pending;
+}
+
+bool hdmitx_hpd_current(struct hdmitx_dev *hdev, unsigned int generation,
+			bool publish)
+{
+	unsigned long flags;
+	bool valid;
+
+	if (!hdmitx_hpd_hw_op(HPD_READ_HPD_GPIO))
+		return false;
+
+	spin_lock_irqsave(&hpd_event_lock, flags);
+	valid = !READ_ONCE(hdev->hpd_lock) && hdev->rhpd_state &&
+		generation == hpd_generation;
+	if (valid && publish)
+		hdev->hpd_state = 1;
+	spin_unlock_irqrestore(&hpd_event_lock, flags);
+	return valid;
+}
+
 static irqreturn_t intr_handler(int irq, void *dev)
 {
 	/* get interrupt status */
@@ -694,28 +742,38 @@ static irqreturn_t intr_handler(int irq, void *dev)
 		else
 			dat_top &= ~(1 << 1);
 	}
-	/* HPD rising */
+	spin_lock(&hpd_event_lock);
+	if (dat_top & 0x6)
+		hpd_generation++;
 	if (dat_top & (1 << 1)) {
+		hpd_debounce_until = jiffies + HZ / 2;
 		hdev->hdmitx_event |= HDMI_TX_HPD_PLUGIN;
 		hdev->hdmitx_event &= ~HDMI_TX_HPD_PLUGOUT;
 		hdev->rhpd_state = 1;
-		hdmitx_phy_bandgap_en(hdev);
-		earc_hdmitx_hpdst(1);
-		queue_delayed_work(hdev->hdmi_wq,
-			&hdev->work_hpd_plugin, HZ / 2);
 	}
 	/* HPD falling */
 	if (dat_top & (1 << 2)) {
 		hdev->hdmitx_event |= HDMI_TX_HPD_PLUGOUT;
 		hdev->hdmitx_event &= ~HDMI_TX_HPD_PLUGIN;
 		hdev->rhpd_state = 0;
+	}
+	if (dat_top & (1 << 0))
+		hdev->hdmitx_event |= HDMI_TX_INTERNAL_INTR;
+	spin_unlock(&hpd_event_lock);
+
+	if (dat_top & (1 << 1)) {
+		hdmitx_phy_bandgap_en(hdev);
+		earc_hdmitx_hpdst(1);
+		mod_delayed_work(hdev->hdmi_wq,
+				 &hdev->work_hpd_plugin, HZ / 2);
+	}
+	if (dat_top & (1 << 2)) {
 		earc_hdmitx_hpdst(0);
 		queue_delayed_work(hdev->hdmi_wq,
 			&hdev->work_hpd_plugout, 0);
 	}
 	/* internal interrupt */
 	if (dat_top & (1 << 0)) {
-		hdev->hdmitx_event |= HDMI_TX_INTERNAL_INTR;
 		queue_delayed_work(hdev->hdmi_wq,
 			&hdev->work_internal_intr, HZ / 10);
 	}
