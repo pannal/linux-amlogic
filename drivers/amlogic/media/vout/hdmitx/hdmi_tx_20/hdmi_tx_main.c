@@ -6983,7 +6983,6 @@ static int hdmi_task_handle(void *data)
 		WQ_SYSFS | WQ_FREEZABLE, 0);
 	INIT_DELAYED_WORK(&hdmitx_device->work_cedst, hdmitx_cedst_process);
 
-	hdmitx_device->tx_aud_cfg = 1; /* default audio configure is on */
 
 	/* Initialise the cached colour before an HPD worker can program the link. */
 	info = hdmitx_get_current_vinfo();
@@ -7357,6 +7356,8 @@ static int amhdmitx_device_init(struct hdmitx_dev *hdmi_dev)
 	pr_info(SYS "Ver: %s\n", HDMITX_VER);
 
 	hdmi_dev->hdtx_dev = NULL;
+	/* Audio notifications can arrive before the HPD thread runs. */
+	hdmi_dev->tx_aud_cfg = 1;
 
 	hdmitx_device.physical_addr = 0xffff;
 	/* init para for NULL protection */

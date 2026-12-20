@@ -2667,12 +2667,30 @@ static void set_aud_info_pkt(struct hdmitx_dev *hdev,
 	hdmitx_wr_reg(HDMITX_DWC_FC_AUDICONF3, 0);
 }
 
+/* Writing N1 commits the complete N/CTS set. A FIFO reset from the
+ * notifier must not latch part of a concurrent modeset's new rate.
+ */
+static DEFINE_SPINLOCK(audio_acr_lock);
+
+static void relatch_audio_n(void)
+{
+	unsigned long flags, fiq_flags;
+
+	raw_local_save_flags(fiq_flags);
+	local_fiq_disable();
+	spin_lock_irqsave(&audio_acr_lock, flags);
+	hdmitx_wr_reg(HDMITX_DWC_AUD_N1, hdmitx_rd_reg(HDMITX_DWC_AUD_N1));
+	spin_unlock_irqrestore(&audio_acr_lock, flags);
+	raw_local_irq_restore(fiq_flags);
+}
+
 static void set_aud_acr_pkt(struct hdmitx_dev *hdev,
 	struct hdmitx_audpara *audio_param)
 {
 	unsigned int data32;
 	unsigned int aud_n_para;
 	unsigned int char_rate;
+	unsigned long flags, fiq_flags;
 
 	/* audio packetizer config */
 	hdmitx_wr_reg(HDMITX_DWC_AUD_INPUTCLKFS, hdev->tx_aud_src ? 4 : 0);
@@ -2700,6 +2718,9 @@ static void set_aud_acr_pkt(struct hdmitx_dev *hdev,
 	pr_info(HW "aud_n_para = %d\n", aud_n_para);
 
 	/* ACR packet configuration */
+	raw_local_save_flags(fiq_flags);
+	local_fiq_disable();
+	spin_lock_irqsave(&audio_acr_lock, flags);
 	data32 = 0;
 	data32 |= (1 << 7);  /* [  7] ncts_atomic_write */
 	data32 |= (0 << 0);  /* [3:0] AudN[19:16] */
@@ -2720,6 +2741,8 @@ static void set_aud_acr_pkt(struct hdmitx_dev *hdev,
 	hdmitx_wr_reg(HDMITX_DWC_AUD_N3, data32);
 	hdmitx_wr_reg(HDMITX_DWC_AUD_N2, (aud_n_para>>8)&0xff); /* AudN[15:8] */
 	hdmitx_wr_reg(HDMITX_DWC_AUD_N1, aud_n_para&0xff); /* AudN[7:0] */
+	spin_unlock_irqrestore(&audio_acr_lock, flags);
+	raw_local_irq_restore(fiq_flags);
 }
 
 static void set_aud_fifo_rst(void)
@@ -2792,6 +2815,7 @@ enum audio_mute_action {
  * MISC_AUDIO_RESET; see audio_cfg_clk_borrow(). Protected by audio_mute_lock.
  */
 static unsigned int audio_cfg_clk_borrowers;
+static unsigned int audio_cfg_saved_clocks;
 
 static void audio_mute_op(struct hdmitx_dev *hdev,
 	enum audio_mute_action action, unsigned int flag)
@@ -2868,12 +2892,23 @@ static bool audio_cfg_clk_borrow(bool borrow, bool entry_muted)
 	spin_lock_irqsave(&audio_mute_lock, flags);
 	muted = amute_flag == 0;
 	if (borrow) {
-		if (!audio_cfg_clk_borrowers++ && muted)
-			hdmitx_set_reg_bits(HDMITX_TOP_CLK_CNTL, 3, 2, 2);
+		if (!audio_cfg_clk_borrowers++) {
+			/* A standalone FIFO reset can precede the first mute
+			 * decision. Preserve even a partially gated boot state.
+			 */
+			audio_cfg_saved_clocks =
+				(hdmitx_rd_reg(HDMITX_TOP_CLK_CNTL) >> 2) & 3;
+			if (audio_cfg_saved_clocks != 3)
+				hdmitx_set_reg_bits(HDMITX_TOP_CLK_CNTL, 3, 2, 2);
+		}
 	} else if (!audio_cfg_clk_borrowers) {
 		underflow = true;
-	} else if (!--audio_cfg_clk_borrowers && muted) {
-		hdmitx_set_reg_bits(HDMITX_TOP_CLK_CNTL, 0, 2, 2);
+	} else if (!--audio_cfg_clk_borrowers) {
+		unsigned int clocks = amute_flag < 0 ? audio_cfg_saved_clocks :
+				      (muted ? 0 : 3);
+
+		if (clocks != 3)
+			hdmitx_set_reg_bits(HDMITX_TOP_CLK_CNTL, clocks, 2, 2);
 	}
 	spin_unlock_irqrestore(&audio_mute_lock, flags);
 	raw_local_irq_restore(fiq_flags);
@@ -3000,8 +3035,8 @@ static int hdmitx_set_audmode(struct hdmitx_dev *hdev,
 	clk_muted = audio_cfg_clk_borrow(true, false);
 	set_aud_fifo_rst();
 	udelay(10);
+	relatch_audio_n();
 	audio_cfg_clk_borrow(false, clk_muted);
-	hdmitx_wr_reg(HDMITX_DWC_AUD_N1, hdmitx_rd_reg(HDMITX_DWC_AUD_N1));
 	/* double confirm that ACR packet is enabled
 	 * simultaneously with audio sample packet
 	 */
@@ -4562,13 +4597,11 @@ static int hdmitx_cntl_misc(struct hdmitx_dev *hdev, unsigned int cmd,
 		 /* bit3: i2s_rst bit4: spdif_rst */
 		hdmitx_wr_reg(HDMITX_DWC_MC_SWRSTZREQ, 0xe7);
 		hdmitx_set_reg_bits(HDMITX_DWC_AUD_SPDIF0, 1, 7, 1);
-		hdmitx_wr_reg(HDMITX_DWC_AUD_N1,
-			      hdmitx_rd_reg(HDMITX_DWC_AUD_N1));
+		relatch_audio_n();
 		udelay(1);
 		hdmitx_wr_reg(HDMITX_DWC_MC_SWRSTZREQ, 0xe7);
 		hdmitx_set_reg_bits(HDMITX_DWC_AUD_SPDIF0, 1, 7, 1);
-		hdmitx_wr_reg(HDMITX_DWC_AUD_N1,
-			      hdmitx_rd_reg(HDMITX_DWC_AUD_N1));
+		relatch_audio_n();
 		udelay(1);
 		audio_cfg_clk_borrow(false, clk_muted);
 		break;
