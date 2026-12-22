@@ -563,7 +563,11 @@ MODULE_PARM_DESC(xbmc_detect_active_area, "\n xbmc_detect_active_area\n");
 
 static bool xbmc_live_frame_l5 = true;
 module_param(xbmc_live_frame_l5, bool, 0644);
-MODULE_PARM_DESC(xbmc_live_frame_l5, "Allow same-picture native P8.1 L5 fill");
+MODULE_PARM_DESC(xbmc_live_frame_l5, "Allow same-picture native P8.1 L5 measurements");
+
+static bool xbmc_clamp_l5;
+module_param(xbmc_clamp_l5, bool, 0664);
+MODULE_PARM_DESC(xbmc_clamp_l5, "Reduce oversized authored L5 borders using live P8.1 measurements");
 
 static bool xbmc_live_frame_l5_trace;
 module_param(xbmc_live_frame_l5_trace, bool, 0644);
@@ -6189,10 +6193,31 @@ static inline void build_level_5_data_select(unsigned char *dst,
 {
   if (xbmc_force_l5_override)
     build_level_5_override_data(dst);
-  else if (area && area->valid)
+  else if (xbmc_detect_active_area && area && area->valid)
     build_level_5_data_from(dst, area->top, area->bottom, area->left, area->right);
   else
     build_level_5_data(dst);
+}
+
+static bool live_l5_clamp_enabled(void)
+{
+  return READ_ONCE(xbmc_clamp_l5) && !xbmc_dv_vp &&
+         dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL;
+}
+
+/* Compare each authored offset in source pixels before output scaling.
+ * The decoder owns measurement history and invalidates it on reset. */
+static void clamp_authored_l5(u8 *block, const struct provider_active_area_req_s *area)
+{
+  const u16 measured[] = { area->left, area->right, area->top, area->bottom };
+  unsigned int i;
+
+  for (i = 0; i < ARRAY_SIZE(measured); i++) {
+    u8 *offset = block + 5 + 2 * i;
+
+    if (get_unaligned_be16(offset) > measured[i] + 16)
+      put_unaligned_be16(measured[i], offset);
+  }
 }
 
 /* Check if an L5 block in the metadata has all-zero offsets */
@@ -6414,8 +6439,11 @@ static inline bool source_meta_copy(
         }
       }
       memcpy(combo_index, orig_index, level_size);
-      if (level == 5)
+      if (level == 5) {
+        if (area && area->valid && live_l5_clamp_enabled() && !xbmc_force_l5_override)
+          clamp_authored_l5(combo_index, area);
         scale_level_5_data(combo_index, w, h, vinfo);
+      }
       combo_index += level_size;
       combo_meta_size += level_size;
       remaining_space -= level_size;
@@ -7339,7 +7367,7 @@ static int dv_parse_metadata_internal(struct vframe_s *vf,
 				toggle_mode != 2 && (use_new || !meta_flag_bl) &&
 				!vf->discard_dv_data && !req.dv_enhance_exist &&
 				xbmc_dv_profile == 8 && xbmc_dv_source_native &&
-				xbmc_detect_active_area && xbmc_meta_level_5 &&
+				xbmc_meta_level_5 && (xbmc_detect_active_area || live_l5_clamp_enabled()) &&
 				((w == 3840 && h == 2160) ||
 				 (w == 1920 && h == 1080));
 

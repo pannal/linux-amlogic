@@ -141,7 +141,7 @@ static void adjust_vpotch(void){}
 static void adjust_vpotch_tv(void){}
 static struct dovi_setting_s dovi_setting,new_dovi_setting;
 static bool xbmc_meta_level_5=true,xbmc_meta_level_5_osdst,xbmc_meta_level_5_subt,dolby_vision_xbmc_osd,dolby_vision_subtitles;
-static bool xbmc_detect_active_area,xbmc_force_l5_override,xbmc_l5_override_additive;
+static bool xbmc_clamp_l5,xbmc_detect_active_area,xbmc_force_l5_override,xbmc_l5_override_additive;
 static u16 xbmc_detected_l5_top,xbmc_detected_l5_bottom,xbmc_detected_l5_left,xbmc_detected_l5_right;
 static u16 xbmc_override_l5_top,xbmc_override_l5_bottom,xbmc_override_l5_left,xbmc_override_l5_right;
 unsigned int debug_dolby;static bool dump_enable;
@@ -315,6 +315,71 @@ static void test_l5_output_mode(void)
  xbmc_meta_level_5_subt=dolby_vision_subtitles=false;
  xbmc_force_l5_override=xbmc_l5_override_additive=xbmc_detect_active_area=false;
  xbmc_override_l5_top=0;
+}
+static void test_authored_l5(void)
+{
+ const struct vinfo_s hd={50,1,1920,1080},uhd={24000,1001,3840,2160};
+ struct provider_active_area_req_s live={.valid=true,.top=274,.bottom=118,.left=0,.right=12};
+ struct md_reg_ipcore3 core={0};
+ u8 m[100]={0},saved[100],out[CORE_META_LENGTH];
+ const unsigned int saved_mode=dolby_vision_mode;
+ dolby_vision_mode=DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL;
+ /* Extended L5 after L9. Check suppression, byte order, tolerance and scaling. */
+ m[70]=3;be32(m+71,3);m[75]=1;be32(m+79,2);m[83]=9;
+ build_level_5_data_from(m+86,414,276,116,28);be32(m+86,9);m[99]=0xab;
+ memcpy(saved,m,sizeof(m));
+ assert(prepare_dv_meta(&core,m,71)>0);
+ const struct {bool clamp,fill,valid;u32 w,h;const struct vinfo_s *mode;u16 l,r,t,b;} cases[]={
+  {false,true,true,3840,2160,&uhd,116,28,414,276},
+  {true,false,false,3840,2160,&uhd,116,28,414,276},
+  {true,false,true,3840,2160,&uhd,0,28,274,118},
+  {true,true,true,3840,2160,&hd,0,14,137,59},
+  {true,false,true,1920,1080,&uhd,0,56,548,236},
+ };
+ for(size_t i=0;i<ARRAY_SIZE(cases);i++){
+  xbmc_clamp_l5=cases[i].clamp;xbmc_detect_active_area=cases[i].fill;live.valid=cases[i].valid;
+  assert(source_meta_copy(m,sizeof(m),&core,&live,false,cases[i].w,cases[i].h,cases[i].mode));
+  assert(reverse_dv_meta(out,&core)==sizeof(m));
+  assert(!memcmp(saved,m,sizeof(m)) && !memcmp(out+70,m+70,21) && out[99]==0xab);
+  assert(get_unaligned_be16(out+91)==cases[i].l && get_unaligned_be16(out+93)==cases[i].r);
+  assert(get_unaligned_be16(out+95)==cases[i].t && get_unaligned_be16(out+97)==cases[i].b);
+ }
+ /* +17 shrinks before halving, and a larger measurement never grows a border. */
+ m[70]=2;build_level_5_data_from(m+79,291,116,0,0);
+ assert(source_meta_copy(m,92,&core,&live,false,3840,2160,&hd));
+ assert(reverse_dv_meta(out,&core)==92 && get_unaligned_be16(out+88)==137 && get_unaligned_be16(out+90)==58);
+ assert(source_meta_copy(m,92,&core,NULL,false,3840,2160,&uhd));
+ assert(reverse_dv_meta(out,&core)==92 && !memcmp(out+79,m+79,13));
+ /* A pending switch away from TV-led output must disarm the clamp. */
+ dolby_vision_mode=DOLBY_VISION_OUTPUT_MODE_IPT;
+ assert(source_meta_copy(m,92,&core,&live,false,3840,2160,&uhd));
+ assert(reverse_dv_meta(out,&core)==92 && !memcmp(out+79,m+79,13));
+ dolby_vision_mode=DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL;xbmc_dv_vp=1;
+ assert(source_meta_copy(m,92,&core,&live,false,3840,2160,&uhd));
+ assert(reverse_dv_meta(out,&core)==92 && !memcmp(out+79,m+79,13));
+ xbmc_dv_vp=0;
+ xbmc_detect_active_area=xbmc_force_l5_override=true;xbmc_override_l5_top=350;
+ for(int additive=0;additive<2;additive++){
+  xbmc_l5_override_additive=additive;
+  assert(source_meta_copy(m,92,&core,&live,false,3840,2160,&uhd));
+  assert(reverse_dv_meta(out,&core)==92 && get_unaligned_be16(out+88)==(additive?641:350));
+ }
+ xbmc_force_l5_override=xbmc_l5_override_additive=false;xbmc_override_l5_top=0;
+ for(int subs=0;subs<2;subs++){
+  xbmc_meta_level_5_subt=dolby_vision_subtitles=subs;
+  xbmc_meta_level_5_osdst=dolby_vision_xbmc_osd=!subs;
+  assert(source_meta_copy(m,92,&core,&live,false,3840,2160,&uhd));
+  assert(reverse_dv_meta(out,&core)==92 && is_level_5_all_zero(out+79));
+ }
+ xbmc_meta_level_5_subt=dolby_vision_subtitles=false;
+ build_level_5_data_from(m+79,0,0,0,0);
+ for(int fill=0;fill<2;fill++) for(int present=0;present<2;present++){
+  xbmc_detect_active_area=fill;m[70]=1+present;
+  assert(source_meta_copy(m,present?92:79,&core,&live,false,3840,2160,&uhd));
+  assert(reverse_dv_meta(out,&core)==92 && out[83]==5);
+  assert(fill ? get_unaligned_be16(out+88)==274 : is_level_5_all_zero(out+79));
+ }
+ xbmc_clamp_l5=xbmc_detect_active_area=false;dolby_vision_mode=saved_mode;
 }
 static void test_source_copy(void){
  unsigned char m[4096]={0},out[CORE_META_LENGTH]={0};struct md_reg_ipcore3 core={0};
@@ -609,7 +674,7 @@ static void test_quiescence(void){
  assert(!pthread_join(call,NULL)&&!pthread_join(unreg,NULL));assert(unreg_done&&!p_funcs_new&&!dv_new_backend_available&&!new_owner.refs&&!old_owner.refs&&!dv_new_legacy_ref&&!dv_context_new&&!dv_new_parser_ready);
  assert(unregister_dv_functions_multi()==0);metadata_parser=NULL;assert(unregister_dv_functions()==0);assert(!p_funcs_stb&&!module_installed&&!ko_info);
 }
-int main(void){setup();test_registration();test_routes();test_raw();test_ll();test_l5_output_mode();test_source_copy();test_source_header();test_cp();test_cp_restores();test_cmv4_routes();test_sdr_metadata();test_quiescence();puts("PASS: extracted routing/raw/LL/L5/CMv4 metadata, SDR controls and L1 diagnostics, CP rollback, registration ownership and whole-transaction unregister quiescence");return 0;}
+int main(void){setup();test_registration();test_routes();test_raw();test_ll();test_l5_output_mode();test_authored_l5();test_source_copy();test_source_header();test_cp();test_cp_restores();test_cmv4_routes();test_sdr_metadata();test_quiescence();puts("PASS: extracted routing/raw/LL/L5/CMv4 metadata, SDR controls and L1 diagnostics, CP rollback, registration ownership and whole-transaction unregister quiescence");return 0;}
 '''
 observation=driver[driver.index('static DEFINE_SPINLOCK(dv_backend_lock);'):driver.index('EXPORT_SYMBOL(dolby_vision_backend_reset)')]
 combined=preamble+public+private+abi+area_request+globals_+observation+services+transport+boost+helpers+format_helpers+''.join(function(n) for n in ['register_dv_functions','unregister_dv_functions','register_dv_functions_multi','unregister_dv_functions_multi','dolby_vision_parse_metadata'])+tests
@@ -626,7 +691,9 @@ if a.negative_controls:
       ('lost_matching_l8','(level_8_size != level_size)','true'),
       ('lost_l11','(level > 8))','(level > 8 && level != 11))'),
       ('ll_authored_l5','memset(out + used + 5, 0, 8);','/* stale source offsets */'),
-      ('ignored_live_area','else if (area && area->valid)','else if (false)'),
+      ('ignored_live_area','else if (xbmc_detect_active_area && area && area->valid)','else if (false)'),
+      ('fill_when_clamping','else if (xbmc_detect_active_area && area && area->valid)','else if (area && area->valid)'),
+      ('loose_l5_threshold','> measured[i] + 16','>= measured[i] + 16'),
       ('integer_refresh','(u64)vinfo->sync_duration_num <=\n\t\t(u64)READ_ONCE(dv_new_blob_max_hz) * vinfo->sync_duration_den','vinfo->sync_duration_num / vinfo->sync_duration_den <= dv_new_blob_max_hz'),
       ('lost_legacy_lifetime','dv_new_legacy_ref = true;','dv_new_legacy_ref = false;'),
       ('unregister_without_transaction','dv_wait_transaction();','/* deliberately unsafe negative control */'),
