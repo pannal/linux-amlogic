@@ -142,8 +142,9 @@ static struct clk_mux g12b_cpu_clk = {
 		},
 };
 
+/* Input 2 is hifi_pll, reserved for audio as in g12a_dec_parent_names */
 static const char * const media_parent_names[] = { "xtal",
-	"gp0_pll", "hifi_pll", "fclk_div2p5", "fclk_div3", "fclk_div4",
+	"gp0_pll", "", "fclk_div2p5", "fclk_div3", "fclk_div4",
 	"fclk_div5",  "fclk_div7"};
 
 static const char * const media_parent_names_mipi[] = { "xtal",

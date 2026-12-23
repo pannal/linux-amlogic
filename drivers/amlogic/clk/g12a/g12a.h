@@ -230,7 +230,13 @@ static const struct pll_rate_table g12a_pcie_pll_rate_table[] = {
 	{ /* sentinel */ },
 };
 
+/*
+ * 12288 * 44.1 kHz and 12288 * 48 kHz, within 0.03 ppm. The fractions are
+ * rounded down, so that the rate read back never exceeds the one in the table
+ * and meson_g12a_pll_round_rate() finds the same entry again.
+ */
 static const struct pll_rate_table g12a_hifi_pll_rate_table[] = {
-	PLL_RATE(589824000ULL,	196, 1, 3), /*DCO=4718.592M*/
+	PLL_FRAC_RATE(541900800ULL, 180, 1, 3, 0, 83047), /*DCO=4335.2064M*/
+	PLL_FRAC_RATE(589824000ULL, 196, 1, 3, 0, 79691), /*DCO=4718.592M*/
 };
 #endif /* __G12A_H */

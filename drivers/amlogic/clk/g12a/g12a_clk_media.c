@@ -78,8 +78,12 @@ static struct clk_hw *dsi_meas_clk_hws[] = {
 	[CLKID_DSI_MEAS_GATE - CLKID_DSI_MEAS_MUX] = &dsi_meas_gate.hw,
 };
 
+/*
+ * Input 5 is hifi_pll. It is reserved for audio and changes rate with it, so
+ * it has no name here: the composite clocks would pick it by rate otherwise.
+ */
 const char *g12a_dec_parent_names[] = { "fclk_div2p5", "fclk_div3",
-	"fclk_div4", "fclk_div5", "fclk_div7", "hifi_pll", "gp0_pll", "xtal"};
+	"fclk_div4", "fclk_div5", "fclk_div7", "", "gp0_pll", "xtal"};
 
 /* cts_vdec_clk */
 static struct clk_mux vdec_p0_mux = {
