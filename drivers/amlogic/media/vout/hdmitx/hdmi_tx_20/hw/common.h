@@ -66,6 +66,7 @@ void set_hpll_od2_gxl(unsigned int div);
 void set_hpll_od3_gxl(unsigned int div);
 
 void set_g12a_hpll_clk_out(unsigned int frac_rate, unsigned int clk);
+bool hdmitx_g12a_hpll_frac_live(unsigned int frac_rate);
 void set_hpll_od1_g12a(unsigned int div);
 void set_hpll_od2_g12a(unsigned int div);
 void set_hpll_od3_g12a(unsigned int div);
