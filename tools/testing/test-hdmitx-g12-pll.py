@@ -41,6 +41,7 @@ static unsigned regs[7], vendor;
 #define pr_info(...) ((void)0)
 """
 fixture += ''.join(f'#define P_HHI_HDMI_PLL_CNTL{i} {i}\n' for i in range(7))
+fixture += re.search('^#define HPLL_5940M_FRAC_1001 .*\n', source, re.M).group()
 fixture += types + pll
 fixture += 'static void program(int frac_rate) { do { ' + select + ' } while (0); }'
 fixture += r"""
@@ -63,7 +64,7 @@ int main(void)
         bool high = c != COLORSPACE_YUV420 &&
             (v == 96 || v == 97 || v == 106 || v == 107 ||
              (!frac && (v == 101 || v == 102)));
-        assert(regs[1] == (frac ? 0x8148 : 0x10000));
+        assert(regs[1] == (frac ? 0x8168 : 0x10000));
         assert(regs[3] == (high || frac ? 0x6a685c00 : 0x6a68dc00));
         assert(regs[4] == (high ? 0x11551293 : frac ? 0x44331290 : 0x65771290));
         runs++;

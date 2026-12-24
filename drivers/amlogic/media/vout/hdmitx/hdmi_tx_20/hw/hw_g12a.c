@@ -84,6 +84,9 @@
 #define P_HHI_HDMI_PLL_CNTL6 HHI_REG_ADDR(0xce)
 #define P_HHI_HDMI_PLL_STS HHI_REG_ADDR(0xcf)
 
+/* 5940 MHz / 1.001 = 24 MHz * (0xf7 + 0x8168 / 0x20000), within 0.01 ppm */
+#define HPLL_5940M_FRAC_1001 0x8168
+
 /*
  * When VCO outputs 6.0 GHz, if VCO unlock with default v1
  * steps, then need reset with v2 or v3
@@ -98,7 +101,7 @@ static bool set_hpll_hclk_v1(unsigned int m, unsigned int frac_val)
 	hd_write_reg(P_HHI_HDMI_PLL_CNTL1, frac_val);
 	hd_write_reg(P_HHI_HDMI_PLL_CNTL2, 0x00000000);
 
-	if (frac_val == 0x8148) {
+	if (frac_val == HPLL_5940M_FRAC_1001) {
 		if (((hdev->para->vic == HDMI_3840x2160p50_16x9) ||
 			(hdev->para->vic == HDMI_3840x2160p60_16x9) ||
 			(hdev->para->vic == HDMI_3840x2160p50_64x27) ||
@@ -214,7 +217,8 @@ void set_g12a_hpll_clk_out(unsigned int frac_rate, unsigned int clk)
 			set_hpll_hclk_dongle_5940m();
 			break;
 		}
-		if (set_hpll_hclk_v1(0xf7, frac_rate ? 0x8148 : 0x10000))
+		if (set_hpll_hclk_v1(0xf7, frac_rate ?
+				     HPLL_5940M_FRAC_1001 : 0x10000))
 			break;
 		if (set_hpll_hclk_v2(0x7b, 0x18000))
 			break;
