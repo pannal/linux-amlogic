@@ -859,7 +859,8 @@ static void enc_vpu_bridge_reset(int mode)
 	}
 }
 
-static void hdmi_tvenc1080i_set(struct hdmitx_vidpara *param)
+static void hdmi_tvenc1080i_set(struct hdmitx_vidpara *param,
+				bool defer_mux)
 {
 	unsigned long VFIFO2VD_TO_HDMI_LATENCY = 2;
 	unsigned long TOTAL_PIXELS = 0, PIXEL_REPEAT_HDMI = 0,
@@ -997,10 +998,12 @@ static void hdmi_tvenc1080i_set(struct hdmitx_vidpara *param)
 		(0 << 8) |
 		(0 << 12)
 	);
-	hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
+	if (!defer_mux)
+		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
 }
 
-static void hdmi_tvenc4k2k_set(struct hdmitx_vidpara *param)
+static void hdmi_tvenc4k2k_set(struct hdmitx_vidpara *param,
+			       bool defer_mux)
 {
 	unsigned long VFIFO2VD_TO_HDMI_LATENCY = 2;
 	unsigned long TOTAL_PIXELS = 4400, PIXEL_REPEAT_HDMI = 0,
@@ -1205,10 +1208,12 @@ static void hdmi_tvenc4k2k_set(struct hdmitx_vidpara *param)
 		hd_set_reg_bits(P_VPU_HDMI_SETTING, 0, 8, 1);
 		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 20, 1);
 	}
-	hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
+	if (!defer_mux)
+		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
 }
 
-static void hdmi_tvenc480i_set(struct hdmitx_vidpara *param)
+static void hdmi_tvenc480i_set(struct hdmitx_vidpara *param,
+			       bool defer_mux)
 {
 	unsigned long VFIFO2VD_TO_HDMI_LATENCY = 1;
 	unsigned long TOTAL_PIXELS = 0, PIXEL_REPEAT_HDMI = 0,
@@ -1389,10 +1394,12 @@ static void hdmi_tvenc480i_set(struct hdmitx_vidpara *param)
 	if ((param->VIC == HDMI_480i60_16x9_rpt) ||
 		(param->VIC == HDMI_576i50_16x9_rpt))
 		hd_set_reg_bits(P_VPU_HDMI_SETTING, 3, 12, 4);
-	hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 0, 1);
+	if (!defer_mux)
+		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 0, 1);
 }
 
-static void hdmi_tvenc_vesa_set(struct hdmitx_vidpara *param)
+static void hdmi_tvenc_vesa_set(struct hdmitx_vidpara *param,
+				bool defer_mux)
 {
 	unsigned long VFIFO2VD_TO_HDMI_LATENCY = 2;
 	unsigned long TOTAL_PIXELS = 0, PIXEL_REPEAT_HDMI = 0,
@@ -1501,7 +1508,8 @@ static void hdmi_tvenc_vesa_set(struct hdmitx_vidpara *param)
 				(0 << 8) |
 				(0 << 12)
 		);
-		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
+		if (!defer_mux)
+			hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
 		break;
 	default:
 		hd_write_reg(P_VPU_HDMI_SETTING, (0 << 0) |
@@ -1513,12 +1521,15 @@ static void hdmi_tvenc_vesa_set(struct hdmitx_vidpara *param)
 				(0 << 8) |
 				(0 << 12)
 		);
-		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
+		if (!defer_mux)
+			hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
 	}
-	hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
+	if (!defer_mux)
+		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
 }
 
-static void hdmi_tvenc_set(struct hdmitx_vidpara *param)
+static void hdmi_tvenc_set(struct hdmitx_vidpara *param,
+			   bool defer_mux)
 {
 	unsigned long VFIFO2VD_TO_HDMI_LATENCY = 2;
 	unsigned long TOTAL_PIXELS = 0, PIXEL_REPEAT_HDMI = 0,
@@ -1545,7 +1556,7 @@ static void hdmi_tvenc_set(struct hdmitx_vidpara *param)
 
 	if ((param->VIC & HDMITX_VESA_OFFSET) == HDMITX_VESA_OFFSET) {
 		/* VESA modes setting */
-		hdmi_tvenc_vesa_set(param);
+		hdmi_tvenc_vesa_set(param, defer_mux);
 		return;
 	}
 
@@ -1819,7 +1830,7 @@ static void hdmi_tvenc_set(struct hdmitx_vidpara *param)
 	case HDMI_3840x1080p100hz:
 	case HDMI_3840x540p240hz:
 	case HDMI_3840x540p200hz:
-		hd_write_reg(P_VPU_HDMI_SETTING, 0x8e);
+		hd_write_reg(P_VPU_HDMI_SETTING, defer_mux ? 0x8c : 0x8e);
 		break;
 	case HDMI_480i60:
 	case HDMI_480i60_16x9:
@@ -1839,7 +1850,8 @@ static void hdmi_tvenc_set(struct hdmitx_vidpara *param)
 		if ((param->VIC == HDMI_480i60_16x9_rpt) ||
 			(param->VIC == HDMI_576i50_16x9_rpt))
 			hd_set_reg_bits(P_VPU_HDMI_SETTING, 3, 12, 4);
-		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 0, 1);
+		if (!defer_mux)
+			hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 0, 1);
 		break;
 	case HDMI_1080i60:
 	case HDMI_1080i50:
@@ -1852,7 +1864,8 @@ static void hdmi_tvenc_set(struct hdmitx_vidpara *param)
 				(0 << 8) |
 				(0 << 12)
 		);
-		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
+		if (!defer_mux)
+			hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
 		break;
 	case HDMI_4k2k_30:
 	case HDMI_4k2k_25:
@@ -1877,7 +1890,8 @@ static void hdmi_tvenc_set(struct hdmitx_vidpara *param)
 			(0 << 8) |
 			(0 << 12)
 		);
-		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
+		if (!defer_mux)
+			hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
 		break;
 	case HDMI_480p60_16x9_rpt:
 	case HDMI_576p50_16x9_rpt:
@@ -1897,7 +1911,8 @@ static void hdmi_tvenc_set(struct hdmitx_vidpara *param)
 		if ((param->VIC == HDMI_480p60_16x9_rpt) ||
 			(param->VIC == HDMI_576p50_16x9_rpt))
 			hd_set_reg_bits(P_VPU_HDMI_SETTING, 3, 12, 4);
-		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
+		if (!defer_mux)
+			hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
 		break;
 	case HDMI_720p60:
 	case HDMI_720p50:
@@ -1910,7 +1925,8 @@ static void hdmi_tvenc_set(struct hdmitx_vidpara *param)
 				(0 << 8) |
 				(0 << 12)
 		);
-		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
+		if (!defer_mux)
+			hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
 		break;
 	default:
 		hd_write_reg(P_VPU_HDMI_SETTING, (0 << 0) |
@@ -1922,12 +1938,14 @@ static void hdmi_tvenc_set(struct hdmitx_vidpara *param)
 				(0 << 8) |
 				(0 << 12)
 		);
-		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
+		if (!defer_mux)
+			hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
 	}
 	if ((param->VIC == HDMI_480p60_16x9_rpt) ||
 		(param->VIC == HDMI_576p50_16x9_rpt))
 		hd_set_reg_bits(P_VPU_HDMI_SETTING, 3, 12, 4);
-	hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
+	if (!defer_mux)
+		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 1, 1);
 	}
 }
 
@@ -2150,14 +2168,14 @@ static void hdmitx_set_scdc(struct hdmitx_dev *hdev)
 	hdev->div40 = hdev->para->tmds_clk_div40;
 }
 
-void hdmitx_set_enc_hw(struct hdmitx_dev *hdev)
+static void hdmitx_set_enc_hw(struct hdmitx_dev *hdev, bool defer_mux)
 {
 	unsigned int data32 = 0;
 
 	set_vmode_enc_hw(hdev);
 
 	if (hdev->flag_3dfp) {
-		hd_write_reg(P_VPU_HDMI_SETTING, 0x8e);
+		hd_write_reg(P_VPU_HDMI_SETTING, defer_mux ? 0x8c : 0x8e);
 	} else {
 		switch (hdev->cur_video_param->VIC) {
 		case HDMI_480i60:
@@ -2166,11 +2184,11 @@ void hdmitx_set_enc_hw(struct hdmitx_dev *hdev)
 		case HDMI_576i50_16x9:
 		case HDMI_480i60_16x9_rpt:
 		case HDMI_576i50_16x9_rpt:
-			hdmi_tvenc480i_set(hdev->cur_video_param);
+			hdmi_tvenc480i_set(hdev->cur_video_param, defer_mux);
 			break;
 		case HDMI_1080i60:
 		case HDMI_1080i50:
-			hdmi_tvenc1080i_set(hdev->cur_video_param);
+			hdmi_tvenc1080i_set(hdev->cur_video_param, defer_mux);
 			break;
 		case HDMI_4k2k_30:
 		case HDMI_4k2k_25:
@@ -2186,10 +2204,10 @@ void hdmitx_set_enc_hw(struct hdmitx_dev *hdev)
 		case HDMI_3840x2160p60_16x9_Y420:
 		case HDMI_4096x2160p50_256x135_Y420:
 		case HDMI_4096x2160p60_256x135_Y420:
-			hdmi_tvenc4k2k_set(hdev->cur_video_param);
+			hdmi_tvenc4k2k_set(hdev->cur_video_param, defer_mux);
 			break;
 		default:
-			hdmi_tvenc_set(hdev->cur_video_param);
+			hdmi_tvenc_set(hdev->cur_video_param, defer_mux);
 		}
 	}
 	/* [ 3: 2] chroma_dnsmp. 0=use pixel 0; 1=use pixel 1; 2=use average. */
@@ -2222,7 +2240,7 @@ void hdmitx_set_enc_hw(struct hdmitx_dev *hdev)
 	case HDMI_576i50_16x9:
 	case HDMI_480i60_16x9_rpt:
 	case HDMI_576i50_16x9_rpt:
-		data32 = (1 << 0) | /* 2b01: ENCI  2b10: ENCP */
+		data32 = (defer_mux ? 0 : 1) | /* ENCI */
 			 (0 << 2) | /* INV_HSYNC */
 			 (0 << 3) | /* INV_VSYNC */
 			 (4 << 5) | /* 0 CrYCb/BGR 1 YCbCr/RGB 2 YCrCb/RBG.. */
@@ -2272,41 +2290,88 @@ void hdmitx_set_enc_hw(struct hdmitx_dev *hdev)
 		}
 	break;
 	}
-	switch (hdev->cur_video_param->VIC) {
+}
+
+static bool hdmitx_uses_encp(enum hdmi_vic vic)
+{
+	switch (vic) {
 	case HDMI_480i60:
 	case HDMI_480i60_16x9:
 	case HDMI_576i50:
 	case HDMI_576i50_16x9:
 	case HDMI_480i60_16x9_rpt:
 	case HDMI_576i50_16x9_rpt:
-		enc_vpu_bridge_reset(0);
-		break;
+		return false;
 	default:
-		enc_vpu_bridge_reset(1);
-		break;
+		return true;
 	}
+}
+
+/* G12B (SWPL-66499): keep the bridge disconnected until the HDMI
+ * controller has completed its reset. Restore the FIFO write clock
+ * before connecting the selected encoder and starting the PHY.
+ */
+static void g12b_disable_venc(void)
+{
+	hd_write_reg(P_ENCI_VIDEO_EN, 0);
+	hd_write_reg(P_ENCP_VIDEO_EN, 0);
+	usleep_range(1000, 1005);
+	hd_set_reg_bits(P_VPU_HDMI_SETTING, 0, 0, 2);
+}
+
+static void g12b_enable_venc(bool encp)
+{
+	unsigned int reg = encp ? P_ENCP_VIDEO_EN : P_ENCI_VIDEO_EN;
+	unsigned int wr_clk = (hd_read_reg(P_VPU_HDMI_SETTING) >> 8) & 0xf;
+
+	hd_write_reg(reg, 0);
+	hd_set_reg_bits(P_VPU_HDMI_SETTING, 0, 0, 2);
+	hd_set_reg_bits(P_VPU_HDMI_SETTING, 0, 8, 4);
+	usleep_range(1000, 1005);
+	hd_set_reg_bits(P_VPU_HDMI_SETTING, wr_clk, 8, 4);
+	usleep_range(1000, 1005);
+	hd_set_reg_bits(P_VPU_HDMI_SETTING, encp ? 2 : 1, 0, 2);
+	usleep_range(1000, 1005);
+	hd_write_reg(reg, 1);
 }
 
 static int hdmitx_set_dispmode(struct hdmitx_dev *hdev)
 {
+	bool g12b = hdev->chip_type == MESON_CPU_ID_G12B;
+	bool encp;
+
 	if (hdev->cur_video_param == NULL) /* disable HDMI */
 		return 0;
 	if (!hdmitx_edid_VIC_support(hdev->cur_video_param->VIC))
 		return -1;
 
 	hdev->cur_VIC = hdev->cur_video_param->VIC;
+	encp = hdmitx_uses_encp(hdev->cur_VIC);
+	if (g12b) {
+		/* The direct disp_mode path skips hdmitx_pre_display_init(). */
+		if (!hdev->flag_3dfp && !hdev->flag_3dtb && !hdev->flag_3dss &&
+		    hd_read_reg(P_HHI_HDMI_PHY_CNTL0))
+			hdmi_phy_suspend();
+		g12b_disable_venc();
+	}
 
 	hdmitx_set_scdc(hdev);
-
 	hdmitx_set_pll(hdev);
+	hdmitx_set_enc_hw(hdev, g12b);
 
-	hdmitx_set_enc_hw(hdev);
+	if (g12b) {
+		hdmitx_set_hw(hdev);
+		g12b_enable_venc(encp);
+	} else {
+		enc_vpu_bridge_reset(encp);
+	}
 
-	/* For 3D, enable phy by SystemControl at last step */
-	if ((!hdev->flag_3dfp) && (!hdev->flag_3dtb) && (!hdev->flag_3dss))
+	/* SystemControl owns PHY enable for 3D. */
+	if (!hdev->flag_3dfp && !hdev->flag_3dtb && !hdev->flag_3dss)
 		hdmitx_set_phy(hdev);
 
-	hdmitx_set_hw(hdev);
+	if (!g12b)
+		hdmitx_set_hw(hdev);
 
 	return 0;
 }
@@ -5547,7 +5612,8 @@ static void config_hdmi20_tx(enum hdmi_vic vic,
 		hdmitx_rd_reg(HDMITX_DWC_FC_VSYNCINWIDTH));
 
 	hdmitx_wr_reg(HDMITX_DWC_MC_CLKDIS, 0);
-	hd_write_reg(P_ENCP_VIDEO_EN, 1); /* enable it finially */
+	if (hdev->chip_type != MESON_CPU_ID_G12B)
+		hd_write_reg(P_ENCP_VIDEO_EN, 1);
 } /* config_hdmi20_tx */
 
 static void hdmitx_csc_config(unsigned char input_color_format,
