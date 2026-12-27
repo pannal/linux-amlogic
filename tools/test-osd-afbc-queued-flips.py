@@ -2,18 +2,19 @@
 """Exercise production AFBC completion, RDMA append, rebuild and backup replay.
 
 MMIO executes the published table once per modeled vsync with the G12B AFBC
-backup enabled. The header-address recovery exclusion comes from the production
-source. IRQ timing, GPU behavior and physical scanout remain device checks.
+backup enabled. Use the actual register tables, recovery and reset policy for
+both continuous flips and the return to linear scanout. IRQ timing, GPU behavior
+and physical scanout remain device checks.
 """
 import argparse
 import os
 from pathlib import Path
-import re
 import runpy
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+OSD = ROOT / "drivers/amlogic/media/osd"
 function = runpy.run_path(str(ROOT / "tools/test-osd-rdma-recovery.py"))["function"]
 
 PRELUDE = r"""
@@ -26,6 +27,11 @@ PRELUDE = r"""
 typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint8_t u8;
+typedef uint16_t u16;
+#include "osd_backup.h"
+#define module_param(...)
+#define module_param_array(...)
+#define MODULE_PARM_DESC(...)
 #define OSD1 0
 #define VIU1 0
 #define READ_ONCE(x) (x)
@@ -49,25 +55,7 @@ typedef uint8_t u8;
 #define OSD_RDMA_STATUS_CLEAR_REJECT ((void)0)
 #define OSD_RDMA_STATUS_MARK_TBL_RST 0x99
 #define OSD_RDMA_STATUS_MARK_TBL_DONE 0
-#define RDMA_STATUS 1
-#define RDMA_CTRL 2
 #define END_ADDR 3
-#define VPP_MISC 4
-#define VPU_MAFBC_HEADER_BUF_ADDR_LOW_S0 0x3a10
-#define VPU_MAFBC_COMMAND 0x3a05
-#define VPU_MAFBC_IRQ_MASK 0x3a03
-#define VIU_SW_RESET 0x1100
-#define VIU_OSD1_TEST_RDDATA 0x1101
-#define OSD1_AFBCD_ENABLE 0x1102
-#define HW_RESET_OSD1_REGS 1
-#define HW_RESET_AFBCD_REGS 2
-#define HW_RESET_MALI_AFBCD_REGS 4
-#define __MESON_CPU_MAJOR_ID_GXM 3
-#define MALI_AFBC 2
-#define OSD_HIGH_ONE 2
-#define OSD_REG_BACKUP_COUNT 0
-#define OSD_AFBC_REG_BACKUP_COUNT 0
-#define MALI_AFBC_REG_BACKUP_COUNT 1
 struct rdma_table_item
 {
   u32 addr, val;
@@ -87,21 +75,29 @@ static struct
 } osd_afbc_scanout[1] = {{true}};
 static struct
 {
+  struct { bool enable; } osd_afbcd[3];
+  bool afbc_force_reset, afbc_status_err_reset;
   int rdma_trace_enable, rdma_trace_num, rdma_trace_reg[4], hw_rdma_en, afbc_regs_backup;
   struct
   {
-    int cpu_id, afbc_type, osd_ver;
+    int cpu_id, afbc_type, osd_ver, osd_count;
   } osd_meson_dev;
-} osd_hw = {.hw_rdma_en = 1, .afbc_regs_backup = 1, .osd_meson_dev = {4, MALI_AFBC, OSD_HIGH_ONE}};
+} osd_hw = {.hw_rdma_en = 1, .afbc_regs_backup = 1, .afbc_force_reset = true,
+            .osd_meson_dev = {__MESON_CPU_MAJOR_ID_G12B, MALI_AFBC, OSD_HIGH_ONE, 3}};
 static struct
 {
   u32 osd_ctrl_stat;
 } hw_osd_reg_array[1];
-static u32 osd_reg_backup[1], osd_backup[1], osd_afbc_reg_backup[1], osd_afbc_backup[1];
-static u32 mali_afbc_reg_backup[] = {VPU_MAFBC_HEADER_BUF_ADDR_LOW_S0}, mali_afbc_backup[32];
-static u32 backup_enable = HW_RESET_MALI_AFBCD_REGS;
+static int enable_vd_zorder;
+static u32 surface;
+static bool mali_afbc_get_error(void)
+{
+  return false;
+}
 static u32 osd_reg_read(u32 reg)
 {
+  if (reg == VPU_MAFBC_SURFACE_CFG)
+    return surface;
   if (reg == RDMA_STATUS)
     return done;
   if (reg == END_ADDR)
@@ -110,6 +106,8 @@ static u32 osd_reg_read(u32 reg)
 }
 static void osd_reg_write(u32 reg, u32 val)
 {
+  if (reg == VPU_MAFBC_SURFACE_CFG)
+    surface = val;
   if (reg == RDMA_CTRL)
     done &= ~val;
   if (reg == END_ADDR)
@@ -119,14 +117,9 @@ static void osd_reg_write(u32 reg, u32 val)
   if (reg == VIU_SW_RESET && val)
     ++reset_writes;
 }
-static void update_backup_reg(u32 addr, u32 val)
-{
-  if (addr == VPU_MAFBC_HEADER_BUF_ADDR_LOW_S0)
-    mali_afbc_backup[addr - VPU_MAFBC_IRQ_MASK] = val;
-}
-static void update_recovery_item(u32 addr, u32 val)
-{
-}
+#define viu2_osd_reg_read(addr) (assert(false), 0)
+#define viu2_osd_reg_set_bits(...) assert(false)
+#define osd_reg_set_bits(...) assert(false)
 static void osd_rdma_mem_cpy(struct rdma_table_item *dst, struct rdma_table_item *src, u32 len)
 {
   memcpy(dst, src, len);
@@ -166,6 +159,7 @@ static u32 next_header;
 static unsigned int frames_to_queue;
 static unsigned int frames_completed;
 static bool pending_frame;
+static bool disable_pending, reenable;
 
 static void queue_flip(void)
 {
@@ -178,6 +172,18 @@ static void queue_flip(void)
 
 static void queue_at(enum QueuePoint point)
 {
+  if (queue_point == point && disable_pending)
+  {
+    disable_pending = false;
+    osd_hw.osd_afbcd[OSD1].enable = false;
+    assert(VSYNCOSD_WR_MPEG_REG_BITS(VPU_MAFBC_SURFACE_CFG, 0, OSD1, 1) == 0);
+    if (reenable)
+    {
+      osd_hw.osd_afbcd[OSD1].enable = true;
+      assert(VSYNCOSD_WR_MPEG_REG_BITS(VPU_MAFBC_SURFACE_CFG, 1, OSD1, 1) == 0);
+    }
+    queued_sequence = osd_afbc_scanout_seq_queued(OSD1);
+  }
   if (queue_point == point && frames_to_queue)
   {
     --frames_to_queue;
@@ -208,9 +214,9 @@ static void osd_update_scan_mode(void)
 
 static void osd_hw_reset(void)
 {
-  /* AFBC active on G12B requests this reset every frame. The production
-   * flush decides whether to reset hardware and which backups to replay. */
-  osd_rdma_reset_and_flush(HW_RESET_MALI_AFBCD_REGS);
+  u32 flags = osd_get_hw_reset_flag();
+  if (flags)
+    osd_rdma_reset_and_flush(flags);
 }
 
 static void tick(void)
@@ -235,6 +241,11 @@ static void setup(bool disable_reset, enum QueuePoint point, unsigned int frames
   rdma_table[0].addr = rdma_table[1].addr = OSD_RDMA_FLAG_REG;
   end = table_paddr + 15;
   done = jiffies = reset_writes = 0;
+  disable_pending = reenable = false;
+  osd_hw.osd_afbcd[0].enable = true;
+  osd_hw.osd_afbcd[1].enable = false;
+  surface = 1;
+  update_backup_reg(VPU_MAFBC_SURFACE_CFG, surface);
   address = 0xa;
   next_header = 0xb;
   osd_rdma_done_seq[0] = 0;
@@ -284,6 +295,41 @@ static void queued_cadence(bool disable_reset)
     assert(reset_writes == 0);
 }
 
+static void surface_disable(bool disable_reset, enum QueuePoint point, u32 config,
+                            bool other_plane, bool immediate_reenable)
+{
+  setup(disable_reset, point, 0);
+  osd_hw.osd_afbcd[1].enable = other_plane;
+  surface = config | 1 | (other_plane ? 2 : 0);
+  update_backup_reg(VPU_MAFBC_SURFACE_CFG, surface);
+  tick(); /* Publish an active AFBC table before the return to linear. */
+  disable_pending = true;
+  reenable = immediate_reenable;
+  tick();
+  assert(!disable_pending);
+  assert(!osd_afbc_scanout_settled(OSD1, queued_sequence, 1));
+
+  /* Active surfaces must stay in the normal backup replay. A second
+   * recovery write could enable them before the reset and header replay. */
+  if ((other_plane || reenable) && (point == BEFORE_IRQ || point == WAKE))
+  {
+    unsigned int writes = 0;
+    for (u32 i = 0; i < item_count; ++i)
+      writes += rdma_table[i].addr == VPU_MAFBC_SURFACE_CFG;
+    assert(writes == 1);
+  }
+
+  /* Read modeled hardware at completion and again when the previous
+   * buffer becomes eligible for release. */
+  const u32 expected = config | (other_plane ? 2 : 0) | (reenable ? 1 : 0);
+  for (u32 count = 1; count <= 2; ++count)
+  {
+    tick();
+    assert(osd_afbc_scanout_settled(OSD1, queued_sequence, count));
+    assert(surface == expected);
+  }
+}
+
 static void restart_receipts(void)
 {
   setup(false, NONE, 0);
@@ -299,53 +345,60 @@ static void restart_receipts(void)
 
 int main(void)
 {
+  backup_regs_init(HW_RESET_MALI_AFBCD_REGS);
+  recovery_regs_init();
   for (int disable_reset = 0; disable_reset <= 1; ++disable_reset)
   {
     for (enum QueuePoint point = BEFORE_IRQ; point <= AFTER_IRQ; ++point)
+    {
       first_flip(disable_reset, point);
+      /* Bit 16 is separate from the surface enables. Preserve both states. */
+      for (u32 config = 0; config <= 0x10000; config += 0x10000)
+      {
+        surface_disable(disable_reset, point, config, false, false);
+        surface_disable(disable_reset, point, config, true, false);
+        surface_disable(disable_reset, point, config, false, true);
+      }
+    }
     queued_cadence(disable_reset);
   }
   restart_receipts();
   puts("PASS AFBC header delivery, late receipts, reset-disabled replay, 40 flips in 40 vsyncs and "
-       "restart receipts");
+       "restart receipts, last-surface disable, other active plane and rapid re-enable");
 }
 """
 
 
 def harness():
-    directory = ROOT / "drivers/amlogic/media/osd"
-    rdma = (directory / "osd_rdma.c").read_text()
-    hardware = (directory / "osd_hw.c").read_text()
-    backup = (directory / "osd_backup.c").read_text()
-    recovery = function(backup, "static s32 get_recovery_item_g12a(")
-    # Extract the actual backed-header exclusion, which caused the lost write.
-    # Other register classes are outside this AFBC header/command fixture.
-    exclusion = re.search(
-        r"case VPU_MAFBC_HEADER_BUF_ADDR_LOW_S0:(.*?)\n\t\tbase =",
-        recovery, re.S).group(1)
-    adapter = (
-        "static int get_recovery_item(u32 addr, u32 *value, u32 *mask) {\n"
-        "  int ret = -1;\n"
-        "  switch (addr) {\n"
-        "  case VPU_MAFBC_HEADER_BUF_ADDR_LOW_S0:\n" + exclusion +
-        "\n    break;\n  }\n  return ret;\n}\n")
+    rdma = (OSD / "osd_rdma.c").read_text()
+    hardware = (OSD / "osd_hw.c").read_text()
+    backup = (OSD / "osd_backup.c").read_text()
+    # Use the driver's enums, register definitions and full recovery tables.
+    # Only the kernel headers and peripheral state are replaced by the fixture.
+    header = (OSD / "osd.h").read_text()
+    enums = "".join(function(header, "enum " + name + " {") + ";\n"
+                    for name in ("cpuid_type_e", "osd_afbc_e", "osd_ver_e"))
+    policy = backup[backup.index("const u16 osd_reg_backup"):]
     functions = [function(rdma, signature) for signature in (
         "static inline void reset_rdma_table(",
         "static int update_table_item(",
         "static inline int wrtie_reg_internal(",
+        "u32 VSYNCOSD_RD_MPEG_REG(",
+        "int VSYNCOSD_WR_MPEG_REG_BITS(",
         "bool osd_rdma_table_pending(",
         "void osd_rdma_ack_vsync(",
         "u32 osd_rdma_reset_count(",
         "int osd_rdma_reset_and_flush(",
     )]
     functions.extend(function(hardware, signature) for signature in (
+        "static u32 osd_get_hw_reset_flag(",
         "static u32 osd_afbc_scanout_seq_now(",
         "static u32 osd_afbc_scanout_seq_queued(",
         "bool osd_afbc_scanout_settled(",
         "void osd_update_vsync_hit(",
     ))
     functions.append(function(rdma, "static void osd_rdma_irq("))
-    return PRELUDE + adapter + "\n".join(functions) + TESTS
+    return enums + PRELUDE + policy + "\n".join(functions) + TESTS
 
 
 def run(source, negative=False):
@@ -356,7 +409,7 @@ def run(source, negative=False):
         path.write_text(source)
         command = [os.environ.get("CC", "gcc"), "-std=gnu99",
                    "-Werror=implicit-function-declaration", "-fno-pie", "-no-pie",
-                   str(path), "-o", str(binary)]
+                   "-I", str(OSD), str(path), "-o", str(binary)]
         if not negative:
             command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
         subprocess.run(command, check=True)
@@ -375,6 +428,10 @@ def main():
     run(source)
     if args.negative_controls:
         for label, before, after in (
+            ("forget the last disable during RDMA rebuild",
+             "addr != VPU_MAFBC_SURFACE_CFG &&", "true &&"),
+            ("recover active surfaces before the AFBC replay",
+             "addr != VPU_MAFBC_SURFACE_CFG ||", "addr != VPU_MAFBC_SURFACE_CFG || 0 &&"),
             ("drop AFBC backup replay with hardware reset disabled",
              "reset_bit &= HW_RESET_MALI_AFBCD_REGS;", "reset_bit = 0;"),
             ("leave the completed table pending until after waking the waiter",

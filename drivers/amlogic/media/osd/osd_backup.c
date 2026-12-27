@@ -455,6 +455,8 @@ static struct reg_item osd3_sc_recovery_table_g12a[] = {
 	{OSD34_SCO_V_START_END, 0x0, 0x0fff0fff, 1},
 };
 
+#define MAFBC_SURFACE_ENABLE_MASK 0x0000000f
+
 static struct reg_item vpu_afbcd_recovery_table_g12a[] = {
 	{
 		VPU_MAFBC_BLOCK_ID,
@@ -486,7 +488,7 @@ static struct reg_item vpu_afbcd_recovery_table_g12a[] = {
 	},
 	{
 		VPU_MAFBC_SURFACE_CFG,
-		0x0, 0x0001000f, 1
+		0x0, 0x00010000 | MAFBC_SURFACE_ENABLE_MASK, 1
 	}
 };
 
@@ -1199,9 +1201,13 @@ static int update_recovery_item_g12a(u32 addr, u32 value)
 		}
 		break;
 	case VPU_MAFBC_BLOCK_ID:
-		/* vpu mali common */
-		if (backup_enable &
-			HW_RESET_MALI_AFBCD_REGS) {
+		/*
+		 * Disabling the last surface stops per-frame AFBC replay.
+		 * Track the latest mask so a late disable can survive the
+		 * RDMA table rebuild even if the previous table already ran.
+		 */
+		if (addr != VPU_MAFBC_SURFACE_CFG &&
+		    (backup_enable & HW_RESET_MALI_AFBCD_REGS)) {
 			ret = 1;
 			break;
 		}
@@ -1422,9 +1428,11 @@ static s32 get_recovery_item_g12a(u32 addr, u32 *value, u32 *mask)
 		}
 		break;
 	case VPU_MAFBC_BLOCK_ID:
-		/* vpu mali common */
-		if (backup_enable &
-			HW_RESET_MALI_AFBCD_REGS) {
+		/* Leave active surfaces to the ordered AFBC reset and replay. */
+		if ((backup_enable & HW_RESET_MALI_AFBCD_REGS) &&
+		    (addr != VPU_MAFBC_SURFACE_CFG ||
+		     (mali_afbc_backup[addr - VPU_MAFBC_IRQ_MASK] &
+		      MAFBC_SURFACE_ENABLE_MASK))) {
 			ret = 2;
 			break;
 		}
