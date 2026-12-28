@@ -599,6 +599,8 @@ struct hdmitx_dev {
 #define CONF_CLR_AUDINFO_PACKET (CMD_CONF_OFFSET + 0x1000 + 0x01)
 /* Publish requested audio state together with its hardware transition. */
 #define CONF_AUDIO_SET_STATE   (CMD_CONF_OFFSET + 0x1000 + 0x02)
+/* 1: mute for a change of the HDR mode, 0: back to the requested state */
+#define CONF_AUDIO_HDR_MUTE    (CMD_CONF_OFFSET + 0x1000 + 0x03)
 
 /***********************************************************************
  *             MISC control, hpd, hpll //cntlmisc

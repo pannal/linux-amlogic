@@ -2932,7 +2932,14 @@ enum audio_mute_action {
 	AUDIO_MUTE_APPLY,
 	AUDIO_MUTE_PUBLISH,
 	AUDIO_MUTE_CURRENT,
+	AUDIO_MUTE_HDR,
 };
+
+/* A change of the HDR mode mutes for some frames. Kept apart from the requested
+ * state in tx_aud_cfg, which the end of that mute must not overwrite. Protected
+ * by audio_mute_lock.
+ */
+static bool audio_hdr_muted;
 
 /* Active sampler/FIFO reset windows in hdmitx_set_audmode() and
  * MISC_AUDIO_RESET; see audio_cfg_clk_borrow(). Protected by audio_mute_lock.
@@ -2949,10 +2956,16 @@ static void audio_mute_op(struct hdmitx_dev *hdev,
 	raw_local_save_flags(fiq_flags);
 	local_fiq_disable();
 	spin_lock_irqsave(&audio_mute_lock, flags);
-	if (action == AUDIO_MUTE_PUBLISH)
+	if (action == AUDIO_MUTE_PUBLISH) {
 		WRITE_ONCE(hdev->tx_aud_cfg, flag);
-	else if (action == AUDIO_MUTE_CURRENT)
-		flag = READ_ONCE(hdev->tx_aud_cfg);
+	} else if (action == AUDIO_MUTE_HDR) {
+		/* Without an HDR mute to end, leave the mute of a video mode change. */
+		if (audio_hdr_muted == (flag != 0))
+			goto out;
+		audio_hdr_muted = flag != 0;
+	}
+	if (action != AUDIO_MUTE_APPLY)
+		flag = !audio_hdr_muted && READ_ONCE(hdev->tx_aud_cfg);
 	enabled = flag != 0;
 	if (amute_flag != enabled)
 		amute_flag = enabled;
@@ -4449,6 +4462,9 @@ static int hdmitx_cntl_config(struct hdmitx_dev *hdev, unsigned int cmd,
 		break;
 	case CONF_AUDIO_SET_STATE:
 		audio_mute_op(hdev, AUDIO_MUTE_PUBLISH, argv);
+		break;
+	case CONF_AUDIO_HDR_MUTE:
+		audio_mute_op(hdev, AUDIO_MUTE_HDR, argv);
 		break;
 	case CONF_VIDEO_MUTE_OP:
 		hdmitx_set_video_mute(hdev, argv);
