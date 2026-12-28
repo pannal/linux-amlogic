@@ -1866,6 +1866,15 @@ void hdmitx_audio_mute_op(unsigned int flag)
 }
 EXPORT_SYMBOL(hdmitx_audio_mute_op);
 
+static void hdmitx_audio_hdr_mute(bool mute)
+{
+	if (hdmitx_device.hdmi_init != 1)
+		return;
+
+	hdmitx_device.hwop.cntlconfig(&hdmitx_device,
+		CONF_AUDIO_HDR_MUTE, mute);
+}
+
 void hdmitx_video_mute_op(unsigned int flag)
 {
 	if (hdmitx_device.hdmi_init != 1)
@@ -1921,6 +1930,8 @@ static void hdr_work_func(struct work_struct *work)
 		unsigned char DRM_HB[3] = {0x87, 0x1, 26};
 		unsigned char DRM_DB[26] = {0x0};
 
+		/* SDR may be back before the work of an HDR start ended its mute */
+		hdmitx_audio_hdr_mute(false);
 		pr_info("hdr_work_func: send zero DRM\n");
 		hdev->hwop.setpacket(HDMI_PACKET_DRM, DRM_DB, DRM_HB);
 
@@ -1952,8 +1963,8 @@ static void hdr_work_func(struct work_struct *work)
 			mute_us = hdr_mute_frame * hdmitx_get_frame_duration();
 			usleep_range(mute_us, mute_us + 10);
 			hdmitx_video_mute_op(1);
-			hdmitx_audio_mute_op(1);
 		}
+		hdmitx_audio_hdr_mute(false);
 		hdmitx_sdr_hdr_uevent(hdev);
 	}
 }
@@ -2212,7 +2223,7 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 	if (hdev->hdmi_current_hdr_mode != hdev->hdmi_last_hdr_mode) {
 		if (hdr_mute_frame) {
 			hdmitx_video_mute_op(0);
-			hdmitx_audio_mute_op(0);
+			hdmitx_audio_hdr_mute(true);
 		}
 		schedule_work(&hdev->work_hdr);
 	}

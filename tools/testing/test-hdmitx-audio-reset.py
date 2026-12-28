@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the hdmitx sampler reset paths against a register model."""
+"""Exercise the hdmitx sampler reset and audio mute paths against a register model."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -23,6 +23,14 @@ for filename in ("hdmi_tx_main.c", "hdmi_tx_main_drm.c"):
     notify = source[source.index("static int hdmitx_notify_callback_a("):]
     assert "struct aud_para *aud_param" in notify
     assert notify.index("if (aud_param->fifo_rst)") < notify.index("MISC_AUDIO_RESET")
+
+# The HDR paths leave the requested state alone, and both ways through the work end the mute.
+MAIN = (TX / "hdmi_tx_main.c").read_text()
+work = MAIN[MAIN.index("static void hdr_work_func("):MAIN.index("#define hdmi_debug()")]
+sdr, hdr = work.split("\t} else {\n\t\tif (hdr_mute_frame)")
+assert "hdmitx_audio_hdr_mute(false)" in sdr and "hdmitx_audio_hdr_mute(false)" in hdr
+assert MAIN.count("hdmitx_audio_hdr_mute(true)") == 1
+assert MAIN.count("hdmitx_audio_mute_op(") == 2  # its definition and the mixer switch
 
 PREAMBLE = r"""
 #include <assert.h>
@@ -95,6 +103,34 @@ int main(void)
   assert(!clocks() && !packets());
   audio_mute_op(&dev, AUDIO_MUTE_CURRENT, 0);
   assert(clocks()==3 && packets()==9 && !audio_cfg_clk_borrowers);
+  /* The mute of an HDR change ends in the state that was asked for. */
+  for (unsigned int asked=0; asked<3; ++asked) {
+    audio_mute_op(&dev, AUDIO_MUTE_PUBLISH, asked);
+    audio_mute_op(&dev, AUDIO_MUTE_HDR, 1);
+    assert(!clocks() && !packets() && dev.tx_aud_cfg==asked);
+    audio_mute_op(&dev, AUDIO_MUTE_CURRENT, 0);
+    assert(!clocks() && !packets());
+    audio_mute_op(&dev, AUDIO_MUTE_HDR, 0);
+    assert(clocks()==(asked ? 3 : 0) && packets()==(asked ? 9 : 0) && dev.tx_aud_cfg==asked);
+    audio_mute_op(&dev, AUDIO_MUTE_HDR, 0);
+    assert(packets()==(asked ? 9 : 0));
+  }
+  /* The mute of a video mode change stays when there is no HDR mute to end. */
+  audio_mute_op(&dev, AUDIO_MUTE_PUBLISH, 1);
+  audio_mute_op(&dev, AUDIO_MUTE_APPLY, 0);
+  audio_mute_op(&dev, AUDIO_MUTE_HDR, 0);
+  assert(!clocks() && !packets());
+  audio_mute_op(&dev, AUDIO_MUTE_CURRENT, 0);
+  assert(packets()==9);
+  /* A state asked for during the HDR mute takes effect at its end. */
+  for (unsigned int asked=0; asked<2; ++asked) {
+    audio_mute_op(&dev, AUDIO_MUTE_PUBLISH, !asked);
+    audio_mute_op(&dev, AUDIO_MUTE_HDR, 1);
+    audio_mute_op(&dev, AUDIO_MUTE_PUBLISH, asked);
+    assert(!packets() && dev.tx_aud_cfg==asked);
+    audio_mute_op(&dev, AUDIO_MUTE_HDR, 0);
+    assert(packets()==(asked ? 9 : 0));
+  }
   puts("PASS cold, muted, repeated, nested and concurrent mute transitions");
 }
 """
