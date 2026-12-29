@@ -251,6 +251,20 @@ static void test_ll(void){
  be32(m+79,8);memset(m+84,0x77,8);assert(dv_new_metadata_valid(m,92));assert(dv_new_ll_metadata(m,92,out)==92);for(int i=84;i<92;i++)assert(!out[i]);
  m[70]=3;assert(!dv_new_metadata_valid(m,92));m[70]=2;be32(m+79,0xffffffff);assert(!dv_new_metadata_valid(m,92));assert(dv_new_ll_metadata(m,92,out)==-EINVAL);
  assert(dv_new_ll_metadata(m,70,out)==-EINVAL);assert(dv_new_ll_metadata(m,4097,out)==-EINVAL);
+ /* A full packet can hold a late L5 but has no room for a second one.
+  * With no L5, leave exactly enough space for insertion, then one byte less. */
+ memset(m, 0, sizeof(m));
+ m[70] = 3;
+ be32(m + 71, 6); m[75] = 1;
+ be32(m + 82, sizeof(m) - 87 - 13); m[86] = 6;
+ be32(m + sizeof(m) - 13, 8); m[sizeof(m) - 9] = 5;
+ assert(dv_new_ll_metadata(m, sizeof(m), out) == sizeof(m));
+ assert(!memcmp(m, out, sizeof(m)));
+ m[70] = 2;
+ assert(dv_new_ll_metadata(m, sizeof(m) - 13, out) == sizeof(m));
+ assert(out[70] == 3 && out[86] == 5 && out[99] == 6);
+ be32(m + 82, sizeof(m) - 87 - 12);
+ assert(dv_new_ll_metadata(m, sizeof(m) - 12, out) == -EOVERFLOW);
 }
 static void test_l5_output_mode(void)
 {
@@ -646,6 +660,55 @@ static struct md_packet cmv4_packet(size_t first, size_t middle, enum packet_sta
  return p;
 }
 
+/* Player-led control needs one zeroed L5. Preserve the parser's block
+ * order when L5 follows L6, even across a repeat or a return to TV-led. */
+static void test_ll_late_l5(void)
+{
+ for (int authored = 0; authored <= 2; authored++) {
+  struct md_packet src = {.size = ETSI_META_OFFSET};
+  struct md_packet expected = {.size = ETSI_META_OFFSET};
+  struct dovi_setting_s s = {0};
+
+  add_block(&src, 1, 6, 1);
+  add_block(&src, 6, 8, 6);
+  add_block(&src, 3, 6, 3);
+  if (authored) {
+   add_block(&src, 5, 9, 0x55);
+   if (authored == 2)
+    add_block(&src, 5, 8, 0x33);
+  }
+  add_block(&src, 9, 1, 9);
+
+  add_block(&expected, 1, 6, 1);
+  if (!authored)
+   add_block(&expected, 5, 8, 0);
+  add_block(&expected, 6, 8, 6);
+  add_block(&expected, 3, 6, 3);
+  if (authored) {
+   add_block(&expected, 5, 9, 0);
+   expected.data[expected.size - 1] = 0x55;
+  }
+  add_block(&expected, 9, 1, 9);
+
+  assert(dv_new_metadata_valid((const char *)src.data, src.size));
+  memcpy(dv_new_md, src.data, src.size);
+  dv_new_md_size = src.size;
+  for (int pass = 0; pass < 2; pass++) {
+   s.use_ll_flag = 1;
+   assert(run(true, &s) == 0);
+   assert(cp_seen_md == dv_cp_md && cp_seen_md_len == expected.size);
+   assert(!memcmp(cp_seen_md, expected.data, expected.size));
+   assert(!memcmp(dv_new_md, src.data, src.size));
+   assert(dv_prepare_new(NULL, false, true));
+  }
+  s.use_ll_flag = 0;
+  assert(run(true, &s) == 0);
+  assert(cp_seen_md == dv_new_md && cp_seen_md_len == src.size);
+  assert(!memcmp(cp_seen_md, src.data, src.size));
+ }
+ assert(dv_prepare_new(&req, false, false));
+}
+
 static void test_cmv4_routes(void)
 {
  const size_t lengths[] = {13, 15, 17, 23, 29};
@@ -734,7 +797,7 @@ static void test_quiescence(void){
  assert(!pthread_join(call,NULL)&&!pthread_join(unreg,NULL));assert(unreg_done&&!p_funcs_new&&!dv_new_backend_available&&!new_owner.refs&&!old_owner.refs&&!dv_new_legacy_ref&&!dv_context_new&&!dv_new_parser_ready);
  assert(unregister_dv_functions_multi()==0);metadata_parser=NULL;assert(unregister_dv_functions()==0);assert(!p_funcs_stb&&!module_installed&&!ko_info);
 }
-int main(void){setup();test_registration();test_routes();test_raw();test_ll();test_l5_output_mode();test_authored_l5();test_source_copy();test_late_source_l5();test_source_header();test_cp();test_cp_restores();test_cmv4_routes();test_sdr_metadata();test_quiescence();puts("PASS: extracted routing/raw/LL/L5/CMv4 metadata, SDR controls and L1 diagnostics, CP rollback, registration ownership and whole-transaction unregister quiescence");return 0;}
+int main(void){setup();test_registration();test_routes();test_raw();test_ll();test_l5_output_mode();test_authored_l5();test_source_copy();test_late_source_l5();test_source_header();test_cp();test_cp_restores();test_cmv4_routes();test_ll_late_l5();test_sdr_metadata();test_quiescence();puts("PASS: extracted routing/raw/LL/L5/CMv4 metadata, SDR controls and L1 diagnostics, CP rollback, registration ownership and whole-transaction unregister quiescence");return 0;}
 '''
 observation=driver[driver.index('static DEFINE_SPINLOCK(dv_backend_lock);'):driver.index('EXPORT_SYMBOL(dolby_vision_backend_reset)')]
 combined=preamble+public+private+abi+area_request+globals_+observation+services+transport+boost+helpers+format_helpers+''.join(function(n) for n in ['register_dv_functions','unregister_dv_functions','register_dv_functions_multi','unregister_dv_functions_multi','dolby_vision_parse_metadata'])+tests
@@ -750,6 +813,8 @@ if a.negative_controls:
       ('mixed_l8_passthrough','(level_8_size != level_size)','false'),
       ('lost_matching_l8','(level_8_size != level_size)','true'),
       ('lost_l11','(level > 8))','(level > 8 && level != 11))'),
+      ('ll_early_l5','if (have_l1 && !have_l5) {','if (have_l1 && (!have_l5 || insert_l5)) {'),
+      ('ll_duplicate_l5','if (level && !(level == 5 && have_l5)) {','if (level) {'),
       ('ll_authored_l5','memset(out + used + 5, 0, 8);','/* stale source offsets */'),
       ('late_l5_requires_measurement','(area || allow_level_5_source) &&','area &&'),
       ('ignored_live_area','else if (xbmc_detect_active_area && area && area->valid)','else if (false)'),

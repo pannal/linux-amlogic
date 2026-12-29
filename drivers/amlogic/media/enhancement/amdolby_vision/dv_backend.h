@@ -213,7 +213,7 @@ static int dv_new_ll_metadata(const char *md, int size, char *out)
 	static const u8 zero_l5[] = { 0, 0, 0, 8, 5, 0, 0, 0, 0, 0, 0, 0, 0 };
 	const u8 *p = (const u8 *)md + ETSI_META_OFFSET;
 	const u8 *end = (const u8 *)md + size;
-	size_t used = ETSI_META_OFFSET;
+	size_t used = ETSI_META_OFFSET, insert_l5 = 0;
 	unsigned int count = 0;
 	bool have_l1 = false, have_l5 = false;
 
@@ -233,15 +233,12 @@ static int dv_new_ll_metadata(const char *md, int size, char *out)
 		level = p[4];
 		if (level == 5 && payload < 8)
 			return -EINVAL;
-		if (have_l1 && !have_l5 && level > 5) {
-			if (sizeof(zero_l5) > DV5_MD_CAPACITY - used || count == 255)
-				return -EOVERFLOW;
-			memcpy(out + used, zero_l5, sizeof(zero_l5));
-			used += sizeof(zero_l5);
-			count++;
-			have_l5 = true;
-		}
-		if (level) {
+		/* L5 can follow L6. Remember where a missing L5 belongs,
+		 * but wait for the full list before inserting one.
+		 */
+		if (have_l1 && !have_l5 && level > 5 && !insert_l5)
+			insert_l5 = used;
+		if (level && !(level == 5 && have_l5)) {
 			if (len > DV5_MD_CAPACITY - used || count == 255)
 				return -EOVERFLOW;
 			memcpy(out + used, p, len);
@@ -258,7 +255,12 @@ static int dv_new_ll_metadata(const char *md, int size, char *out)
 	if (have_l1 && !have_l5) {
 		if (sizeof(zero_l5) > DV5_MD_CAPACITY - used || count == 255)
 			return -EOVERFLOW;
-		memcpy(out + used, zero_l5, sizeof(zero_l5));
+		if (!insert_l5)
+			insert_l5 = used;
+		else
+			memmove(out + insert_l5 + sizeof(zero_l5),
+				out + insert_l5, used - insert_l5);
+		memcpy(out + insert_l5, zero_l5, sizeof(zero_l5));
 		used += sizeof(zero_l5);
 		count++;
 	}
