@@ -448,6 +448,44 @@ static void add_block(struct md_packet *p, u8 level, size_t length, u8 tag)
  p->size += 5 + length;
 }
 
+/* Standard DV without a live measurement (e.g. Profile 7 FEL). The parser
+ * can put L6 before L5. Dropping L6 must not leave an extra zero L5. */
+static void test_late_source_l5(void)
+{
+ const struct vinfo_s uhd = {24000, 1001, 3840, 2160};
+ struct md_packet src = {.size = ETSI_META_OFFSET};
+ struct md_packet expected = {.size = ETSI_META_OFFSET};
+ struct md_reg_ipcore3 core = {0};
+ u8 out[CORE_META_LENGTH];
+ const struct { bool osd, subs; } steps[] = {
+  {false, false}, {false, true}, {false, false}, {true, false}, {false, false},
+ };
+
+ add_block(&src, 1, 6, 1);
+ add_block(&src, 6, 8, 6);
+ add_block(&src, 5, 8, 0);
+ /* L/R = 0, T/B = 276, in big endian. */
+ put_unaligned_be16(276, src.data + src.size - 4);
+ put_unaligned_be16(276, src.data + src.size - 2);
+ assert(dv_new_metadata_valid((const char *)src.data, src.size));
+ add_block(&expected, 1, 6, 1);
+ add_block(&expected, 5, 8, 0);
+
+ xbmc_meta_level_5_osdst = xbmc_meta_level_5_subt = true;
+ for (size_t i = 0; i < ARRAY_SIZE(steps); i++) {
+  u16 border = steps[i].osd || steps[i].subs ? 0 : 276;
+  dolby_vision_xbmc_osd = steps[i].osd;
+  dolby_vision_subtitles = steps[i].subs;
+  put_unaligned_be16(border, expected.data + expected.size - 4);
+  put_unaligned_be16(border, expected.data + expected.size - 2);
+  assert(prepare_dv_meta(&core, src.data, ETSI_META_OFFSET) > 0);
+  assert(source_meta_copy(src.data, src.size, &core, NULL, false, 3840, 2160, &uhd));
+  assert(reverse_dv_meta(out, &core) == expected.size);
+  assert(!memcmp(out, expected.data, expected.size));
+ }
+ xbmc_meta_level_5_osdst = xbmc_meta_level_5_subt = false;
+}
+
 static int run_sdr(bool newer, struct dovi_setting_s *s, int size)
 {
  return dv_run_control_path(newer, FORMAT_DOVI, FORMAT_SDR,
@@ -696,7 +734,7 @@ static void test_quiescence(void){
  assert(!pthread_join(call,NULL)&&!pthread_join(unreg,NULL));assert(unreg_done&&!p_funcs_new&&!dv_new_backend_available&&!new_owner.refs&&!old_owner.refs&&!dv_new_legacy_ref&&!dv_context_new&&!dv_new_parser_ready);
  assert(unregister_dv_functions_multi()==0);metadata_parser=NULL;assert(unregister_dv_functions()==0);assert(!p_funcs_stb&&!module_installed&&!ko_info);
 }
-int main(void){setup();test_registration();test_routes();test_raw();test_ll();test_l5_output_mode();test_authored_l5();test_source_copy();test_source_header();test_cp();test_cp_restores();test_cmv4_routes();test_sdr_metadata();test_quiescence();puts("PASS: extracted routing/raw/LL/L5/CMv4 metadata, SDR controls and L1 diagnostics, CP rollback, registration ownership and whole-transaction unregister quiescence");return 0;}
+int main(void){setup();test_registration();test_routes();test_raw();test_ll();test_l5_output_mode();test_authored_l5();test_source_copy();test_late_source_l5();test_source_header();test_cp();test_cp_restores();test_cmv4_routes();test_sdr_metadata();test_quiescence();puts("PASS: extracted routing/raw/LL/L5/CMv4 metadata, SDR controls and L1 diagnostics, CP rollback, registration ownership and whole-transaction unregister quiescence");return 0;}
 '''
 observation=driver[driver.index('static DEFINE_SPINLOCK(dv_backend_lock);'):driver.index('EXPORT_SYMBOL(dolby_vision_backend_reset)')]
 combined=preamble+public+private+abi+area_request+globals_+observation+services+transport+boost+helpers+format_helpers+''.join(function(n) for n in ['register_dv_functions','unregister_dv_functions','register_dv_functions_multi','unregister_dv_functions_multi','dolby_vision_parse_metadata'])+tests
@@ -713,6 +751,7 @@ if a.negative_controls:
       ('lost_matching_l8','(level_8_size != level_size)','true'),
       ('lost_l11','(level > 8))','(level > 8 && level != 11))'),
       ('ll_authored_l5','memset(out + used + 5, 0, 8);','/* stale source offsets */'),
+      ('late_l5_requires_measurement','(area || allow_level_5_source) &&','area &&'),
       ('ignored_live_area','else if (xbmc_detect_active_area && area && area->valid)','else if (false)'),
       ('fill_when_clamping','else if (xbmc_detect_active_area && area && area->valid)','else if (area && area->valid)'),
       ('loose_l5_threshold','> measured[i] + 16','>= measured[i] + 16'),

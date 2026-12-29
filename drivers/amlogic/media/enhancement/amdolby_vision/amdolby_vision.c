@@ -6345,7 +6345,6 @@ static inline bool source_meta_copy(
   // Validate buffer sizes upfront
   size_t remaining_space = CORE_META_LENGTH - ETSI_META_OFFSET;
   size_t remaining_input = orig_meta_size - ETSI_META_OFFSET;
-  bool live_source_l5 = area && source_has_level_5(orig_index, remaining_input);
 
   unsigned int num_levels = 0;
   uint8_t level = 0;
@@ -6362,6 +6361,11 @@ static inline bool source_meta_copy(
       && !(xbmc_meta_level_5_osdst && dolby_vision_xbmc_osd)
       && !(xbmc_meta_level_5_subt && dolby_vision_subtitles));
 
+  /* A source L5 can follow L6 even without live measurements (e.g. FEL).
+   * Keep the existing insertion order when suppressing a non-live L5. */
+  bool has_source_l5 = (area || allow_level_5_source) &&
+                       source_has_level_5(orig_index, remaining_input);
+
   while (orig_index < orig_end_index)
   {
     size_t payload, level_size;
@@ -6377,7 +6381,7 @@ static inline bool source_meta_copy(
     if (level_size > remaining_space)
       return false;
 
-    if ((level > 5) && !level_5_done && level_1_done && !live_source_l5)
+    if ((level > 5) && !level_5_done && level_1_done && !has_source_l5)
     {
       if (remaining_space < LEVEL_5_LENGTH || num_levels == 255)
         return false;
