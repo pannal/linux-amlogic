@@ -21,3 +21,4 @@
 void set_vmode_enc_hw(struct hdmitx_dev *hdev);
 
 void hdmitx_set_video_mute(struct hdmitx_dev *hdev, unsigned int op);
+void hdmitx_set_mute_rgb(struct hdmitx_dev *hdev, bool rgb);

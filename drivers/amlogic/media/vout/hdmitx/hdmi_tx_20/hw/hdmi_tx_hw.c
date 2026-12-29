@@ -4501,6 +4501,8 @@ static int hdmitx_cntl_config(struct hdmitx_dev *hdev, unsigned int cmd,
 			ret = 0;
 		break;
 	case CONF_CLR_DV_VS10_SIG:
+		/* Direct DV to HDR also restores ordinary RGB without Q01. */
+		hdmitx_set_mute_rgb(hdev, false);
 /* if current is DV/VSIF.DOVI, next will swith to HDR, need set
  * Dolby_Vision_VS10_Signal_Type as 0
  */
@@ -4513,10 +4515,18 @@ static int hdmitx_cntl_config(struct hdmitx_dev *hdev, unsigned int cmd,
 		}
 		break;
 	case CONF_AVI_RGBYCC_INDIC:
+		if (argv != COLORSPACE_RGB444)
+			hdmitx_set_mute_rgb(hdev, false);
 		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF0, argv, 0, 2);
 		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF0, 0, 7, 1);
 		break;
 	case CONF_AVI_Q01:
+		/* Both standard DV RGB8 VSIF paths and EMP set full RGB.
+		 * LL RGB uses limited range. AHEAD and the first, disable-only
+		 * DV exit packet leave the current AVI colour untouched.
+		 */
+		hdmitx_set_mute_rgb(hdev, argv == RGB_RANGE_FUL &&
+			hdev->hdmi_current_eotf_type == EOTF_T_DOLBYVISION);
 		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF2, argv, 2, 2);
 		break;
 	case CONF_AVI_YQ01:
@@ -5063,6 +5073,10 @@ static void config_hdmi20_tx(enum hdmi_vic vic,
 	data32 |= ((((input_color_format == COLORSPACE_YUV422) &&
 		(output_color_format != COLORSPACE_YUV422)) ? 2 : 0) << 4);
 	hdmitx_wr_reg(HDMITX_DWC_CSC_CFG, data32);
+	/* A modeset rebuilds CSC and AVI from the ordinary YCbCr input.
+	 * The next RGB8 DV AVI update will reassert the tunnel.
+	 */
+	hdmitx_set_mute_rgb(hdev, false);
 	hdmitx_csc_config(input_color_format, output_color_format, color_depth);
 	/* The time of the LG49UF6600 TV processing AVI infoframe is particular.
 	 * If don't sleep for 200ms, the color of video will turn

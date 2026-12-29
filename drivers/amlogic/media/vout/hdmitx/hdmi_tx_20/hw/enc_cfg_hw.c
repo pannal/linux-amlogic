@@ -1744,6 +1744,37 @@ static struct vic_tvregs_set tvregsTab_3dfp[] = {
  * Never hold it over a full modeset, clock programming or sleeps. */
 static DEFINE_SPINLOCK(video_mute_lock);
 static bool video_mute_applied;
+static bool video_mute_rgb;
+
+static void video_mute_chroma_locked(void)
+{
+	/* Neutral YCbCr chroma drives the red and blue lanes in a full-range
+	 * RGB8 DV tunnel. Use zero on all three lanes in that transport.
+	 */
+	unsigned int chroma = video_mute_rgb ? 0 : 0x200;
+
+	hd_write_reg(P_VENC_VIDEO_TST_CB, chroma);
+	hd_write_reg(P_VENC_VIDEO_TST_CR, chroma);
+}
+
+/* Kodi can hold black before the first DV packet. Follow the applied AVI
+ * colour changes even between mute requests, without changing ownership,
+ * consuming a pending IRQ request or briefly selecting normal video.
+ */
+void hdmitx_set_mute_rgb(struct hdmitx_dev *hdev, bool rgb)
+{
+	unsigned long flags;
+
+	if (hdev->bist_lock)
+		return;
+	spin_lock_irqsave(&video_mute_lock, flags);
+	if (video_mute_rgb != rgb) {
+		video_mute_rgb = rgb;
+		if (video_mute_applied)
+			video_mute_chroma_locked();
+	}
+	spin_unlock_irqrestore(&video_mute_lock, flags);
+}
 
 void hdmitx_set_video_mute(struct hdmitx_dev *hdev, unsigned int op)
 {
@@ -1755,12 +1786,11 @@ void hdmitx_set_video_mute(struct hdmitx_dev *hdev, unsigned int op)
 	if (op == VIDEO_MUTE) {
 		if (hdev->chip_type < MESON_CPU_ID_SC2)
 			hd_set_reg_bits(P_HHI_GCLK_OTHER, 1, 3, 1);
-		hd_set_reg_bits(P_ENCP_VIDEO_MODE_ADV, 0, 3, 1);
-		hd_write_reg(P_VENC_VIDEO_TST_EN, 1);
 		hd_write_reg(P_VENC_VIDEO_TST_MDSEL, 0);
 		hd_write_reg(P_VENC_VIDEO_TST_Y, 0x0);
-		hd_write_reg(P_VENC_VIDEO_TST_CB, 0x200);
-		hd_write_reg(P_VENC_VIDEO_TST_CR, 0x200);
+		video_mute_chroma_locked();
+		hd_set_reg_bits(P_ENCP_VIDEO_MODE_ADV, 0, 3, 1);
+		hd_write_reg(P_VENC_VIDEO_TST_EN, 1);
 	} else {
 		hd_set_reg_bits(P_ENCP_VIDEO_MODE_ADV, 1, 3, 1);
 		hd_write_reg(P_VENC_VIDEO_TST_EN, 0);
