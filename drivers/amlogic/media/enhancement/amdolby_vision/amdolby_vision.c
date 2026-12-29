@@ -6171,12 +6171,23 @@ static inline u16 l5_saturating_add(u16 a, u16 b)
 }
 
 static inline void build_level_5_additive_data(unsigned char *dst,
-                                               const unsigned char *src_l5)
+                                               const unsigned char *src_l5,
+                                               u8 clear_edges)
 {
   u16 left   = ((u16)src_l5[5] << 8)  | src_l5[6];
   u16 right  = ((u16)src_l5[7] << 8)  | src_l5[8];
   u16 top    = ((u16)src_l5[9] << 8)  | src_l5[10];
   u16 bottom = ((u16)src_l5[11] << 8) | src_l5[12];
+
+  /* Clear only the authored part. Kodi's fit-to-screen padding remains. */
+  if (clear_edges & 1)
+    top = 0;
+  if (clear_edges & 2)
+    bottom = 0;
+  if (clear_edges & 4)
+    left = 0;
+  if (clear_edges & 8)
+    right = 0;
 
   build_level_5_data_from(dst,
                           l5_saturating_add(top, xbmc_override_l5_top),
@@ -6415,7 +6426,8 @@ static inline bool source_meta_copy(
         if (xbmc_detect_active_area) {
           if (xbmc_force_l5_override) {
             if (xbmc_l5_override_additive)
-              build_level_5_additive_data(combo_index, orig_index);
+              build_level_5_additive_data(combo_index, orig_index,
+                  area && live_l5_clamp_enabled() ? area->clear_edges : 0);
             else
               build_level_5_override_data(combo_index);
             substituted = true;
@@ -7369,7 +7381,9 @@ static int dv_parse_metadata_internal(struct vframe_s *vf,
 				xbmc_dv_profile == 8 && xbmc_dv_source_native &&
 				xbmc_meta_level_5 && (xbmc_detect_active_area || live_l5_clamp_enabled()) &&
 				((w == 3840 && h == 2160) ||
-				 (w == 1920 && h == 1080));
+				 (w == 1920 && h == 1080) ||
+				 (live_l5_clamp_enabled() && xbmc_detect_active_area &&
+				  xbmc_force_l5_override && xbmc_l5_override_additive));
 
 			if (live_l5)
 				vf_notify_provider_by_name(dv_provider,

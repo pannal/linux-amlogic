@@ -49,6 +49,11 @@ struct vframe_states {
 struct provider_active_area_req_s {
 	const struct vframe_s *vf;
 	bool valid;
+	/* Independent of valid (the full-frame rectangle). Confirmed picture
+	 * at a cropped edge, bits 0..3 top, bottom, left, right.
+	 * Uses the alignment byte before the offsets.
+	 */
+	u8 clear_edges;
 	u16 top, bottom, left, right;
 };
 

@@ -364,6 +364,28 @@ static void test_authored_l5(void)
   assert(source_meta_copy(m,92,&core,&live,false,3840,2160,&uhd));
   assert(reverse_dv_meta(out,&core)==92 && get_unaligned_be16(out+88)==(additive?641:350));
  }
+ /* Cropped 3840x1744: only confirmed edges lose their authored inset. */
+ xbmc_l5_override_additive=true;
+ xbmc_override_l5_top=xbmc_override_l5_bottom=208;
+ build_level_5_data_from(m+79,170,170,4,7);
+ for(unsigned mask=0;mask<16;mask++){
+  struct provider_active_area_req_s crop={.clear_edges=mask};
+  assert(source_meta_copy(m,92,&core,&crop,false,3840,1744,&uhd));
+  assert(reverse_dv_meta(out,&core)==92);
+  assert(get_unaligned_be16(out+88)==((mask&1)?208:378));
+  assert(get_unaligned_be16(out+90)==((mask&2)?208:378));
+  assert(get_unaligned_be16(out+84)==((mask&4)?0:4));
+  assert(get_unaligned_be16(out+86)==((mask&8)?0:7));
+ }
+ struct provider_active_area_req_s crop={.clear_edges=3};
+ assert(source_meta_copy(m,92,&core,&crop,false,3840,1744,&hd));
+ assert(reverse_dv_meta(out,&core)==92 && get_unaligned_be16(out+88)==104);
+ xbmc_clamp_l5=false;
+ assert(source_meta_copy(m,92,&core,&crop,false,3840,1744,&uhd));
+ assert(reverse_dv_meta(out,&core)==92 && get_unaligned_be16(out+88)==378);
+ xbmc_clamp_l5=true;
+ xbmc_override_l5_bottom=0;
+ build_level_5_data_from(m+79,291,116,0,0);
  xbmc_force_l5_override=xbmc_l5_override_additive=false;xbmc_override_l5_top=0;
  for(int subs=0;subs<2;subs++){
   xbmc_meta_level_5_subt=dolby_vision_subtitles=subs;
