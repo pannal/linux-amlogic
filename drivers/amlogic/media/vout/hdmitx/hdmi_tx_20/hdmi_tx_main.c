@@ -58,6 +58,7 @@
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_tx_ddc.h>
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_tx_module.h>
 #include "hdmi_tx_video_mute.h"
+#include "hdmi_tx_hdr_event.h"
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_config.h>
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_tx_notify.h>
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_tx_ext.h>
@@ -1883,26 +1884,15 @@ void hdmitx_video_mute_op(unsigned int flag)
 }
 EXPORT_SYMBOL(hdmitx_video_mute_op);
 
-/*
- *  SDR/HDR uevent
- *  1: SDR to HDR
- *  0: HDR to SDR
- */
 static void hdmitx_sdr_hdr_uevent(struct hdmitx_dev *hdev)
 {
-	if ((hdev->hdmi_last_hdr_mode == 0) &&
-		(hdev->hdmi_current_hdr_mode != 0)) {
-		/* SDR -> HDR*/
-		extcon_set_state_sync(hdmitx_extcon_hdr, EXTCON_DISP_HDMI, 1);
-		hdmitx_set_uevent(HDMITX_HDR_EVENT, 1);
-	} else if ((hdev->hdmi_last_hdr_mode != 0) &&
-			(hdev->hdmi_current_hdr_mode == 0)) {
-		/* HDR -> SDR*/
-		extcon_set_state_sync(hdmitx_extcon_hdr, EXTCON_DISP_HDMI, 0);
-		hdmitx_set_uevent(HDMITX_HDR_EVENT, 0);
-	}
-	/* NOTE: for HDR <-> HLG, also need update last mode */
-	hdev->hdmi_last_hdr_mode = hdev->hdmi_current_hdr_mode;
+	bool active;
+
+	if (!hdmitx_hdr_event_changed(hdev, &active))
+		return;
+
+	extcon_set_state_sync(hdmitx_extcon_hdr, EXTCON_DISP_HDMI, active);
+	hdmitx_set_uevent(HDMITX_HDR_EVENT, active);
 }
 
 /* frame duration(us) for one frame */

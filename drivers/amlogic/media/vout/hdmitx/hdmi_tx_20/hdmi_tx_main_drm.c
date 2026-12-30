@@ -59,6 +59,7 @@
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_tx_module.h>
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_tx_ext.h>
 #include "hdmi_tx_video_mute.h"
+#include "hdmi_tx_hdr_event.h"
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_config.h>
 #include "hw/tvenc_conf.h"
 #include "hw/common.h"
@@ -1522,24 +1523,14 @@ void hdmitx_video_mute_op(unsigned int flag)
 }
 EXPORT_SYMBOL(hdmitx_video_mute_op);
 
-/*
- *  SDR/HDR uevent
- *  1: SDR to HDR
- *  0: HDR to SDR
- */
 static void hdmitx_sdr_hdr_uevent(struct hdmitx_dev *hdev)
 {
-	if ((hdev->hdmi_last_hdr_mode == 0) &&
-	    (hdev->hdmi_current_hdr_mode != 0)) {
-		/* SDR -> HDR*/
-		hdev->hdmi_last_hdr_mode = hdev->hdmi_current_hdr_mode;
-		extcon_set_state_sync(hdmitx_extcon_hdr, EXTCON_DISP_HDMI, 1);
-	} else if ((hdev->hdmi_last_hdr_mode != 0) &&
-		   (hdev->hdmi_current_hdr_mode == 0)) {
-		/* HDR -> SDR*/
-		hdev->hdmi_last_hdr_mode = hdev->hdmi_current_hdr_mode;
-		extcon_set_state_sync(hdmitx_extcon_hdr, EXTCON_DISP_HDMI, 0);
-	}
+	bool active;
+
+	if (!hdmitx_hdr_event_changed(hdev, &active))
+		return;
+
+	extcon_set_state_sync(hdmitx_extcon_hdr, EXTCON_DISP_HDMI, active);
 }
 
 static void hdr_work_func(struct work_struct *work)
@@ -5710,6 +5701,7 @@ static int amhdmitx_device_init(struct hdmitx_dev *hdmi_dev)
 	/* init para for NULL protection */
 	hdmitx_device.para = hdmi_get_fmt_name("invalid",
 						hdmitx_device.fmt_attr);
+	spin_lock_init(&hdmi_dev->edid_spinlock);
 	hdmitx_device.hdmi_last_hdr_mode = 0;
 	hdmitx_device.hdmi_current_hdr_mode = 0;
 	hdmitx_device.unplug_powerdown = 0;
