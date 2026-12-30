@@ -40,9 +40,6 @@ static void osd_update_fifo(u32 index);
 LIST_HEAD(update_list);
 static DEFINE_SPINLOCK(osd_lock);
 static unsigned long lock_flags;
-#ifdef FIQ_VSYNC
-static unsigned long fiq_flag;
-#endif
 static update_func_t hw_func_array[HW_REG_INDEX_MAX] = {
 		osd_update_color_mode,
 		osd_update_enable,
@@ -60,51 +57,34 @@ static update_func_t hw_func_array[HW_REG_INDEX_MAX] = {
 };
 
 
+/* Caller holds osd_lock across the state change and its publication. */
+static inline void add_to_update_list_locked(u32 osd_idx, u32 cmd_idx)
+{
+#ifdef FIQ_VSYNC
+	unsigned long fiq_flag;
+
+	raw_local_save_flags(fiq_flag);
+	local_fiq_disable();
+#endif
 #ifdef CONFIG_AMLOGIC_MEDIA_FB_OSD_VSYNC_RDMA
+	if (osd_hw.hw_rdma_en || osd_hw.osd_use_latch[osd_idx])
+		osd_hw.reg[cmd_idx].update_func(osd_idx);
+	else
+#endif
+		osd_hw.updated[osd_idx] |= 1U << cmd_idx;
 #ifdef FIQ_VSYNC
-#define add_to_update_list(osd_idx, cmd_idx) \
-	do { \
-		spin_lock_irqsave(&osd_lock, lock_flags); \
-		raw_local_save_flags(fiq_flag); \
-		local_fiq_disable(); \
-		if (osd_hw.hw_rdma_en || osd_hw.osd_use_latch[osd_idx]) \
-			osd_hw.reg[cmd_idx].update_func(osd_idx); \
-		else \
-			osd_hw.updated[osd_idx] |= (1<<cmd_idx); \
-		raw_local_irq_restore(fiq_flag); \
-		spin_unlock_irqrestore(&osd_lock, lock_flags); \
-	} while (0)
-#else
-#define add_to_update_list(osd_idx, cmd_idx) \
-	do { \
-		spin_lock_irqsave(&osd_lock, lock_flags); \
-		if (osd_hw.hw_rdma_en || osd_hw.osd_use_latch[osd_idx]) \
-			osd_hw.reg[cmd_idx].update_func(osd_idx); \
-		else \
-			osd_hw.updated[osd_idx] |= (1<<cmd_idx); \
-		spin_unlock_irqrestore(&osd_lock, lock_flags); \
-	} while (0)
+	raw_local_irq_restore(fiq_flag);
 #endif
-#else
-#ifdef FIQ_VSYNC
-#define add_to_update_list(osd_idx, cmd_idx) \
-	do { \
-		spin_lock_irqsave(&osd_lock, lock_flags); \
-		raw_local_save_flags(fiq_flag); \
-		local_fiq_disable(); \
-		osd_hw.updated[osd_idx] |= (1<<cmd_idx); \
-		raw_local_irq_restore(fiq_flag); \
-		spin_unlock_irqrestore(&osd_lock, lock_flags); \
-	} while (0)
-#else
-#define add_to_update_list(osd_idx, cmd_idx) \
-	do { \
-		spin_lock_irqsave(&osd_lock, lock_flags); \
-		osd_hw.updated[osd_idx] |= (1<<cmd_idx); \
-		spin_unlock_irqrestore(&osd_lock, lock_flags); \
-	} while (0)
-#endif
-#endif
+}
+
+static inline void add_to_update_list(u32 osd_idx, u32 cmd_idx)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&osd_lock, flags);
+	add_to_update_list_locked(osd_idx, cmd_idx);
+	spin_unlock_irqrestore(&osd_lock, flags);
+}
 
 #ifdef CONFIG_AMLOGIC_MEDIA_FB_OSD_VSYNC_RDMA
 #define remove_from_update_list(osd_idx, cmd_idx) \

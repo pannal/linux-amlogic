@@ -59,14 +59,24 @@ static ktime_t ktime_get(void) { return (ktime_t){++clock_now}; }
 #define osd_vsync_wq VIU1
 #define osd_vsync2_wq VIU2
 static u32 get_output_device_id(u32 index) { return index < 2 ? 0 : 1; }
-static void add_to_update_list(u32 index, int update) {
-    assert(update==DISP_GEOMETRY);
+// This fixture presents linear frames. The AFBC pan test covers active surfaces.
+static struct { bool active, disable_on_pan; u32 xoffset, yoffset; } osd_afbc_scanout[3];
+static bool held;
+#define spin_lock_irqsave(l,f) do { assert(!held); held = true; } while (0)
+#define spin_unlock_irqrestore(l,f) do { assert(held); held = false; } while (0)
+static void osd_afbc_scanout_disable_locked(u32 index) { assert(false); }
+static void osd_afbc_scanout_set_hidden(u32 index, bool hidden) {
+    assert(held && !hidden);
+}
+static void add_to_update_list_locked(u32 index, int update) {
+    assert(held && update==DISP_GEOMETRY);
     pending_buffer = osd_hw.pandata[index].y_start / 1080;
 }
 #define osd_log_dbg2(...) ((void)0)
 #define MODULE_BASE 0
 static int get_vpu_mem_pd_vmod(int mod) { assert(mod==VPU_VIU_VD1); return power_down; }
 static long wait_refresh(int output, bool condition, unsigned long timeout) {
+    assert(!held);
     ++waited[output];
     waited_timeout=timeout;
     assert(!condition);

@@ -3020,15 +3020,9 @@ int osd_afbc_scanout_flip(u32 index, u32 phy_addr, u32 width, u32 height,
 	return 0;
 }
 
-void osd_afbc_scanout_disable(u32 index)
+/* Caller holds osd_lock and has checked that the plane is active. */
+static void osd_afbc_scanout_disable_locked(u32 index)
 {
-	if (index >= HW_OSD_COUNT)
-		return;
-	spin_lock_irqsave(&osd_lock, lock_flags);
-	if (!osd_afbc_scanout[index].active) {
-		spin_unlock_irqrestore(&osd_lock, lock_flags);
-		return;
-	}
 	osd_afbc_scanout[index].active = false;
 	osd_afbc_scanout[index].disable_on_pan = false;
 	osd_hw.osd_afbcd[index].enable = DISABLE;
@@ -3047,7 +3041,18 @@ void osd_afbc_scanout_disable(u32 index)
 	osd_hw.src_data[index].h = osd_afbc_scanout[index].pan_h + 1;
 	osd_afbc_scanout_apply(index);
 	osd_afbc_scanout[index].change_seq = osd_afbc_scanout_seq_queued(index);
-	spin_unlock_irqrestore(&osd_lock, lock_flags);
+}
+
+void osd_afbc_scanout_disable(u32 index)
+{
+	unsigned long flags;
+
+	if (index >= HW_OSD_COUNT)
+		return;
+	spin_lock_irqsave(&osd_lock, flags);
+	if (osd_afbc_scanout[index].active)
+		osd_afbc_scanout_disable_locked(index);
+	spin_unlock_irqrestore(&osd_lock, flags);
 }
 
 /* End the session with the next linear pan, in the same vsync: the caller has
@@ -5945,27 +5950,27 @@ static void osd_pan_display_layers_fence_viu2(
 
 void osd_pan_display_hw(u32 index, unsigned int xoffset, unsigned int yoffset)
 {
+	unsigned long flags;
 	long diff_x, diff_y;
 	u32 output_index;
 
 	if (index >= HW_OSD_COUNT)
 		return;
 	output_index = get_output_device_id(index);
-	spin_lock_irqsave(&osd_lock, lock_flags);
+	/* A flip must not inherit a linear pan as its AFBC source window,
+	 * or be disabled by an earlier pan after cancelling disable_on_pan.
+	 */
+	spin_lock_irqsave(&osd_lock, flags);
 	if (osd_afbc_scanout[index].active) {
-		bool end = osd_afbc_scanout[index].disable_on_pan;
-
-		/* Shown again by the vsync that ends the AFBC session. */
 		osd_afbc_scanout[index].xoffset = xoffset;
 		osd_afbc_scanout[index].yoffset = yoffset;
-		spin_unlock_irqrestore(&osd_lock, lock_flags);
-		if (end) {
-			osd_afbc_scanout_disable(index);
-			osd_afbc_scanout_unhide(index);
+		if (osd_afbc_scanout[index].disable_on_pan) {
+			osd_afbc_scanout_disable_locked(index);
+			osd_afbc_scanout_set_hidden(index, false);
 		}
+		spin_unlock_irqrestore(&osd_lock, flags);
 		return;
 	}
-	spin_unlock_irqrestore(&osd_lock, lock_flags);
 	if (xoffset != osd_hw.pandata[index].x_start
 	    || yoffset != osd_hw.pandata[index].y_start) {
 		diff_x = xoffset - osd_hw.pandata[index].x_start;
@@ -5980,13 +5985,14 @@ void osd_pan_display_hw(u32 index, unsigned int xoffset, unsigned int yoffset)
 			- osd_hw.pandata[index].x_start + 1;
 		osd_hw.src_data[index].h = osd_hw.pandata[index].y_end
 			- osd_hw.pandata[index].y_start + 1;
-		add_to_update_list(index, DISP_GEOMETRY);
+		add_to_update_list_locked(index, DISP_GEOMETRY);
 		if (osd_hw.osd_fps_start[output_index])
 			osd_hw.osd_fps[output_index]++;
 		/* osd_wait_vsync_hw(); */
 	}
 	/* After the geometry: a vsync in between must not show stale lines. */
-	osd_afbc_scanout_unhide(index);
+	osd_afbc_scanout_set_hidden(index, false);
+	spin_unlock_irqrestore(&osd_lock, flags);
 #ifdef CONFIG_AMLOGIC_MEDIA_FB_EXT
 	osd_ext_clone_pan(index);
 #endif
