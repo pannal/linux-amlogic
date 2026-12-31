@@ -1188,7 +1188,9 @@ int hdmitx_construct_vsif(struct hdmitx_dev *hdev, enum vsif_type type,
 		len = 5;
 		if (is_hdmi14_4k(hdev->cur_VIC)) {
 			fill_hdmi4k_vsif_data(hdev->cur_VIC, DB, HB);
-			hdmitx_set_avi_vic(0);
+			/* With LLDV suppression the packet writer decides. */
+			if (!hdmitx_lldv_vsif_suppress_enabled())
+				hdmitx_set_avi_vic(0);
 		}
 		break;
 	case VT_ALLM:
