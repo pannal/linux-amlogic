@@ -59,6 +59,12 @@ static bool is_corrected(const struct dovi_setting_s*s,const struct dovi_setting
  }
  return !memcmp(s,&want,sizeof(want))&&dv_pending_output==DV_OUT_CORRECTED;
 }
+#define player_corrected(s,lib) assert(is_player_corrected(s,lib))
+static bool is_player_corrected(const struct dovi_setting_s*s,const struct dovi_setting_s*lib){
+ struct dovi_setting_s want=*lib;want.dm_reg3.rgb2yuv_off1+=1;want.dm_reg3.rgb2yuv_off2+=1;
+ for(int i=1;i<512;++i){store(want.dm_lut1.tm_lut_i,i,i*8+2);store(want.dm_lut2.tm_lut_i,i,i*8+2);}
+ return !memcmp(s,&want,sizeof(want))&&dv_pending_output==DV_OUT_PLAYER;
+}
 #define patch(s,newer,led,flag) assert(!dv_lib_patch(s,NULL,NULL,newer,led,flag))
 '''
 TESTS = r'''
@@ -93,6 +99,21 @@ static void test_patch(void){
   s=lib;patch(&s,newer,false,CP_FLAG_CHANGE_TC2);unpatched(&s,&lib);
  }
 }
+static void test_player(void){
+ for(int newer=0;newer<2;++newer){
+  struct dovi_setting_s lib,s;library(&lib,100);xbmc_dv_offset_fix=true;
+  s=lib;dv_lib_patched=false;patch(&s,newer,DV_LED_PLAYER,CP_FLAG_CHANGE_TC2);player_corrected(&s,&lib);
+  /* the codes do not add up while the library leaves everything alone */
+  for(int i=0;i<50;++i){dv_lib_restore(&s);unpatched(&s,&lib);patch(&s,newer,DV_LED_PLAYER,0);player_corrected(&s,&lib);}
+  /* to display-led and back: each from the library's values */
+  dv_lib_restore(&s);patch(&s,newer,DV_LED_DISPLAY,0);corrected(&s,&lib,newer);
+  dv_lib_restore(&s);patch(&s,newer,DV_LED_PLAYER,0);player_corrected(&s,&lib);
+  dv_lib_restore(&s);patch(&s,newer,DV_LED_NONE,0);unpatched(&s,&lib);assert(dv_pending_output==DV_OUT_LIB);
+  /* graphics curves the library marks as not valid */
+  struct dovi_setting_s junk=lib;memset(&junk.dm_lut2,0x5a,sizeof(junk.dm_lut2));
+  s=junk;patch(&s,newer,DV_LED_PLAYER,CP_FLAG_CONST_TC2|CP_FLAG_CHANGE_TC2);player_corrected(&s,&lib);
+ }
+}
 static void test_disable(void){
  struct dovi_setting_s lib;library(&lib,100);xbmc_dv_offset_fix=true;
  new_dovi_setting=lib;patch(&new_dovi_setting,false,true,CP_FLAG_CHANGE_TC2);corrected(&new_dovi_setting,&lib,false);
@@ -100,7 +121,7 @@ static void test_disable(void){
  unpatched(&new_dovi_setting,&lib);assert(dv_applied_output==DV_OUT_LIB&&!dv_lib_patched&&!dv_lib_lut2_valid);
 }
 int main(void){
- test_curves();test_patch();test_disable();
+ test_curves();test_patch();test_player();test_disable();
  puts("PASS: offset correction, patch/restore and kept library curves");
 }
 '''
@@ -140,8 +161,10 @@ def main():
                     ('graphics-restore-forgotten', '\tif (dv_lib_lut2_valid)\n\t\tsetting->dm_lut2 = dv_lib_lut2;\n}', '}'),
                     ('invalid-curve-used', '\tif (flag & CP_FLAG_CONST_TC2)\n\t\tdv_lib_lut2_kept = true;', '\tif (false)\n\t\tdv_lib_lut2_kept = true;'),
                     ('kept-curve-forgotten-next-frame', '\telse if (flag & CP_FLAG_CHANGE_TC2)\n\t\tdv_lib_lut2_kept = false;', '\telse\n\t\tdv_lib_lut2_kept = false;'),
-                    ('patched-curve-left-on-exit', '(display_led || was_patched) && dv_lib_lut2_valid', 'display_led && dv_lib_lut2_valid'),
+                    ('patched-curve-left-on-exit', '(led || was_patched) && dv_lib_lut2_valid', 'led && dv_lib_lut2_valid'),
                     ('curve-of-other-library', '\t\tdv_lib_newer = newer;\n\t\tdv_lib_lut2_valid = false;', '\t\tdv_lib_newer = newer;'),
+                    ('player-chroma-forgotten', '\t\tsetting->dm_reg3.rgb2yuv_off2 += 1;\n', ''),
+                    ('player-graphics-forgotten', '\t\tdv_lib_lift_lut(setting->dm_lut2.tm_lut_i);\n\t\tsetting->dm_reg3.rgb2yuv_off1 += 1;', '\t\tsetting->dm_reg3.rgb2yuv_off1 += 1;'),
                     ('switch-ignored', 'if (READ_ONCE(xbmc_dv_offset_fix))', 'if (true)')]:
                 assert source.count(old) == 1, (name, source.count(old))
                 run(name, source.replace(old, new), False)

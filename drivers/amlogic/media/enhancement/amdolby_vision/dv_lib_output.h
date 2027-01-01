@@ -3,7 +3,8 @@
 #define DV_LIB_OUTPUT_H
 
 /*
- * Changes to what the Dolby Vision libraries return, for display-led output.
+ * Changes to what the Dolby Vision libraries return, for display-led output
+ * and player-led YCC.
  *
  * They are made in new_dovi_setting, so the cores and the metadata change on
  * the same frame. The library gets its own values back before it runs again.
@@ -45,11 +46,14 @@ static void dv_lib_lift_lut(u32 *tm_lut_i)
 		}
 }
 
+/* Which output dv_lib_patch() may change. */
+enum dv_led { DV_LED_NONE, DV_LED_DISPLAY, DV_LED_PLAYER };
+
 /*
- * What the cores do with display-led DV: the library's way, the same
- * with its fixed code offset corrected, or the film's own format.
+ * What the cores do with DV: the library's way, the same with its fixed code
+ * offset corrected (display-led or player-led), or the film's own format.
  */
-enum dv_output { DV_OUT_LIB, DV_OUT_CORRECTED, DV_OUT_FILM };
+enum dv_output { DV_OUT_LIB, DV_OUT_CORRECTED, DV_OUT_FILM, DV_OUT_PLAYER };
 static enum dv_output dv_pending_output;	/* new_dovi_setting */
 static enum dv_output dv_cached_output;		/* dovi_setting */
 static enum dv_output dv_applied_output;	/* the cores */
@@ -135,13 +139,13 @@ static void dv_lib_straight_lut(struct dm_lut_ipcore *lut)
  * Returns true when the caller has to send the film's header.
  */
 static bool dv_lib_patch(struct dovi_setting_s *setting, const u8 *film,
-			 const u8 *lib, bool newer, bool display_led, int flag)
+			 const u8 *lib, bool newer, int led, int flag)
 {
 	struct dm_reg_ipcore2 reg2 = setting->dm_reg2;
 	bool was_patched = dv_lib_patched;
 	s64 white = 0;
 
-	dv_lib_patched = display_led;
+	dv_lib_patched = led != DV_LED_NONE;
 	dv_pending_output = DV_OUT_LIB;
 	dv_pending_black = DV_BLACK_IPT;
 	dv_lib_reg1 = setting->dm_reg1;
@@ -163,16 +167,29 @@ static bool dv_lib_patch(struct dovi_setting_s *setting, const u8 *film,
 	if (!dv_lib_lut2_kept) {
 		dv_lib_lut2 = setting->dm_lut2;
 		dv_lib_lut2_valid = true;
-	} else if (display_led && !dv_lib_lut2_valid) {
+	} else if (led && !dv_lib_lut2_valid) {
 		/* None since Dolby Vision or this library started. */
 		dv_lib_straight_lut(&setting->dm_lut2);
 		dv_lib_lut2 = setting->dm_lut2;
 		dv_lib_lut2_valid = true;
-	} else if ((display_led || was_patched) && dv_lib_lut2_valid) {
+	} else if ((led || was_patched) && dv_lib_lut2_valid) {
 		setting->dm_lut2 = dv_lib_lut2;
 	}
-	if (!display_led)
+	if (!led)
 		return false;
+
+	/*
+	 * Player-led YCC above black is 1.5 codes low in luma and 1 in chroma.
+	 * Two codes in the curves are 1.7 on the output.
+	 */
+	if (led == DV_LED_PLAYER) {
+		dv_pending_output = DV_OUT_PLAYER;
+		dv_lib_lift_lut(setting->dm_lut1.tm_lut_i);
+		dv_lib_lift_lut(setting->dm_lut2.tm_lut_i);
+		setting->dm_reg3.rgb2yuv_off1 += 1;
+		setting->dm_reg3.rgb2yuv_off2 += 1;
+		return false;
+	}
 
 	if (film && dv_src_header_ok(film) &&
 	    dv_src_core2_matrices(&reg2, &setting->dm_reg3, film, lib, newer, &white)) {
