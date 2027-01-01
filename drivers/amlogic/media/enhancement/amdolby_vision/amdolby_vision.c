@@ -123,7 +123,7 @@ MODULE_PARM_DESC(xbmc_dv_source_transport, "Send display-led native DV in the fi
 module_param(xbmc_dv_source_applied, bool, 0444);
 MODULE_PARM_DESC(xbmc_dv_source_applied, "The film's own colour format is on the output now");
 module_param(xbmc_dv_offset_fix, bool, 0664);
-MODULE_PARM_DESC(xbmc_dv_offset_fix, "Correct the fixed code offset of display-led DV");
+MODULE_PARM_DESC(xbmc_dv_offset_fix, "Correct the fixed code offset of display-led DV and player-led YCC");
 module_param(xbmc_dv_new_sdr_route, bool, 0664);
 MODULE_PARM_DESC(xbmc_dv_new_sdr_route, "Experimental: also permit the newer backend for native DV to SDR output");
 module_param(xbmc_dv_new_sdr_gpr, bool, 0664);
@@ -7419,7 +7419,19 @@ static int dv_parse_metadata_internal(struct vframe_s *vf,
 			if (live_l5 && READ_ONCE(xbmc_live_frame_l5_trace))
 				trace_live_frame_l5(vf, &new_dovi_setting.md_reg3, &area);
 		} else if (flag >= 0) {
-			dv_lib_patch(&new_dovi_setting, NULL, NULL, use_new, false, flag);
+			/* player-led YCC, 12 bit 4:2:2 */
+			bool player_led = is_meson_g12b_cpu() && xbmc_dv_vp == 0 &&
+				READ_ONCE(xbmc_dv_offset_fix) &&
+				src_format == FORMAT_DOVI && dst_format == FORMAT_DOVI &&
+				dolby_vision_ll_policy == DOLBY_VISION_LL_YUV422 &&
+				new_dovi_setting.dovi_ll_enable &&
+				!new_dovi_setting.diagnostic_enable &&
+				!(dolby_vision_flags & (FLAG_CERTIFICAION |
+					FLAG_BYPASS_CSC | FLAG_BYPASS_CVM |
+					FLAG_FORCE_RGB_OUTPUT));
+
+			dv_lib_patch(&new_dovi_setting, NULL, NULL, use_new,
+				     player_led ? DV_LED_PLAYER : DV_LED_NONE, flag);
 		}
 
 		if (graphics_trace_cp)
