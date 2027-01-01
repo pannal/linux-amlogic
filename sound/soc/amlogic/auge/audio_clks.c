@@ -17,6 +17,7 @@
 #undef pr_fmt
 #define pr_fmt(fmt) "audio_clocks: " fmt
 
+#include <linux/clk.h>
 #include <linux/of_device.h>
 
 #include "audio_clks.h"
@@ -24,6 +25,86 @@
 #define DRV_NAME "audio-clocks"
 
 DEFINE_SPINLOCK(aclk_lock);
+
+/* The clocks of the streams that have hifi_pll, and the rate each needs */
+#define HIFI_PLL_USERS 8
+static struct { struct clk *clk; unsigned int rate; } hifi_users[HIFI_PLL_USERS];
+static DEFINE_MUTEX(hifi_lock);
+
+void aml_hifi_pll_release(struct clk *clk)
+{
+	int i;
+
+	mutex_lock(&hifi_lock);
+	for (i = 0; i < HIFI_PLL_USERS; i++)
+		if (hifi_users[i].clk == clk)
+			hifi_users[i].clk = NULL;
+	mutex_unlock(&hifi_lock);
+}
+
+/*
+ * The mplls are up to 8 ppm slow at the rates audio needs, as they only move
+ * in steps and the lowest bit of their fraction has no effect. hifi_pll runs
+ * at 12288 fs, from which these clocks divide without a remainder.
+ *
+ * Returns hifi_pll locked at a multiple of freq for the output clock clk, until
+ * aml_hifi_pll_release(). NULL if clk does not have it as an input, freq does
+ * not divide it, or another stream needs it at the other family of rates. Claim
+ * it again for every stream, the pll may have moved in between.
+ */
+struct clk *aml_hifi_pll_claim(struct clk *clk, unsigned int freq)
+{
+	static const unsigned int pll_rates[] = { 589824000, 541900800 };
+	struct clk_hw *hw, *parent = NULL;
+	unsigned int i, rate = 0;
+	int slot = -1;
+
+	if (IS_ERR_OR_NULL(clk))
+		return NULL;
+	aml_hifi_pll_release(clk);
+
+	for (i = 0; freq && i < ARRAY_SIZE(pll_rates) && !rate; i++)
+		if (pll_rates[i] % freq == 0)
+			rate = pll_rates[i];
+	if (!rate)
+		return NULL;
+
+	hw = __clk_get_hw(clk);
+	for (i = 0; i < clk_hw_get_num_parents(hw); i++) {
+		parent = clk_hw_get_parent_by_index(hw, i);
+		if (parent && !strcmp(clk_hw_get_name(parent), "hifi_pll"))
+			break;
+		parent = NULL;
+	}
+	if (!parent)
+		return NULL;
+
+	mutex_lock(&hifi_lock);
+	for (i = 0; i < HIFI_PLL_USERS; i++) {
+		if (!hifi_users[i].clk)
+			slot = i;
+		else if (hifi_users[i].rate != rate)
+			goto busy;
+	}
+	if (slot < 0)
+		goto busy;
+
+	/* clk_get_rate() reads the pll back, clk_set_rate() relies on that */
+	if (abs((long)clk_get_rate(parent->clk) - (long)rate) > 100 &&
+	    (clk_round_rate(parent->clk, rate) != rate ||
+	     clk_set_rate(parent->clk, rate) ||
+	     abs((long)clk_get_rate(parent->clk) - (long)rate) > 100))
+		goto busy;
+
+	hifi_users[slot].clk = clk;
+	hifi_users[slot].rate = rate;
+	mutex_unlock(&hifi_lock);
+	return parent->clk;
+
+busy:
+	mutex_unlock(&hifi_lock);
+	return NULL;
+}
 
 static const struct of_device_id audio_clocks_of_match[] = {
 	{

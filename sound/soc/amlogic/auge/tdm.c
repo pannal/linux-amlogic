@@ -40,6 +40,7 @@
 #include <linux/amlogic/media/vout/hdmi_tx/hdmi_tx_ext.h>
 #include <linux/mutex.h>
 
+#include "audio_clks.h"
 #include "ddr_mngr.h"
 #include "tdm_hw.h"
 #include "sharebuffer.h"
@@ -169,6 +170,8 @@ struct aml_tdm {
 	/* virtual link for i2s to hdmitx */
 	int i2s2hdmitx;
 	int acodec_adc;
+	/* what mclk runs from: clk or hifi_pll */
+	struct clk *clk_src;
 	uint last_mpll_freq;
 	uint last_mclk_freq;
 	uint last_fmt;
@@ -418,25 +421,36 @@ static int aml_set_tdm_mclk(struct aml_tdm *p_tdm, unsigned int freq)
 {
 	unsigned int ratio = aml_mpll_mclk_ratio(freq);
 	unsigned int mpll_freq = 0;
+	struct clk *src = aml_hifi_pll_claim(p_tdm->mclk, freq);
+	bool changed = src != NULL; /* the pll may have moved in between */
 
 	p_tdm->setting.sysclk = freq;
 
 	mpll_freq = freq * ratio;
-	if (mpll_freq != p_tdm->last_mpll_freq) {
-		clk_set_rate(p_tdm->clk, mpll_freq);
-		p_tdm->last_mpll_freq = mpll_freq;
+	if (!src) {
+		src = p_tdm->clk;
+		if (mpll_freq != p_tdm->last_mpll_freq) {
+			clk_set_rate(p_tdm->clk, mpll_freq);
+			p_tdm->last_mpll_freq = mpll_freq;
+		}
 	}
 
-	if (freq != p_tdm->last_mclk_freq) {
+	if (src != p_tdm->clk_src) {
+		clk_set_parent(p_tdm->mclk, src);
+		p_tdm->clk_src = src;
+		changed = true;
+	}
+
+	if (changed || freq != p_tdm->last_mclk_freq) {
 		clk_set_rate(p_tdm->mclk, freq);
 		p_tdm->last_mclk_freq = freq;
 	}
 
-	pr_debug("set mclk:%d, mpll:%d, get mclk:%lu, mpll:%lu\n",
+	pr_debug("set mclk:%d, mpll:%d, get mclk:%lu, src:%lu\n",
 		freq,
 		freq * ratio,
 		clk_get_rate(p_tdm->mclk),
-		clk_get_rate(p_tdm->clk));
+		clk_get_rate(p_tdm->clk_src));
 
 	return 0;
 }
@@ -614,6 +628,8 @@ static int tdm_clk_set(struct snd_kcontrol *kcontrol,
 	mclk_rate <<= 1;
 
 	aml_set_tdm_mclk(p_tdm, mclk_rate);
+	if (!cpu_dai->active)
+		aml_hifi_pll_release(p_tdm->mclk);
 
 	return 0;
 }
@@ -862,7 +878,7 @@ static void tdm_sharebuffer_prepare(struct snd_pcm_substream *substream,
 			1,
 			p_tdm->chipinfo->separate_tohdmitx_en);
 		ops->set_clks(p_tdm->samesource_sel,
-			p_tdm->clk,
+			p_tdm->clk_src,
 			(p_tdm->last_mclk_freq >> 1), 1);
 	}
 }
@@ -1710,6 +1726,11 @@ static int aml_dai_tdm_hw_free(struct snd_pcm_substream *substream,
 
 	aml_tdm_hw_setting_free(p_tdm, substream->stream);
 
+	/* playback and capture share mclk */
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK ?
+	    !cpu_dai->capture_active : !cpu_dai->playback_active)
+		aml_hifi_pll_release(p_tdm->mclk);
+
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		locker_release_frddr(locker, cpu_dai->name);
 	else
@@ -1731,8 +1752,15 @@ static int aml_dai_set_tdm_sysclk(struct snd_soc_dai *cpu_dai,
 				int clk_id, unsigned int freq, int dir)
 {
 	struct aml_tdm *p_tdm = snd_soc_dai_get_drvdata(cpu_dai);
+	int ret;
 
-	return aml_set_tdm_mclk(p_tdm, freq);
+	ret = aml_set_tdm_mclk(p_tdm, freq);
+
+	/* the card also sets a default at boot, without a stream */
+	if (!cpu_dai->active)
+		aml_hifi_pll_release(p_tdm->mclk);
+
+	return ret;
 }
 
 static int aml_dai_set_bclk_ratio(struct snd_soc_dai *cpu_dai,
@@ -2324,6 +2352,7 @@ static int aml_tdm_platform_probe(struct platform_device *pdev)
 	p_tdm->clk = devm_clk_get(&pdev->dev, "clk_srcpll");
 	if (IS_ERR(p_tdm->clk))
 		dev_warn(&pdev->dev, "Can't retrieve srcpll clock\n");
+	p_tdm->clk_src = p_tdm->clk;
 
 	p_tdm->mclk = devm_clk_get(&pdev->dev, "mclk");
 	if (IS_ERR(p_tdm->mclk))

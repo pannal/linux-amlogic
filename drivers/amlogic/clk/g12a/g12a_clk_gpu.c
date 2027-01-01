@@ -26,7 +26,8 @@
 #include "../clkc.h"
 #include "g12a.h"
 
-const char *g12a_gpu_parent_names[] = { "xtal", "gp0_pll", "hifi_pll",
+/* Input 2 is hifi_pll, reserved for audio as in g12a_dec_parent_names */
+const char *g12a_gpu_parent_names[] = { "xtal", "gp0_pll", "",
 	"fclk_div2p5", "fclk_div3", "fclk_div4", "fclk_div5", "fclk_div7"};
 
 static struct clk_mux gpu_p0_mux = {

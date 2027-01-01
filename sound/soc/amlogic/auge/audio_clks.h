@@ -107,6 +107,9 @@ extern struct audio_clk_init sc2_audio_clks_init;
 extern struct audio_clk_init tm2_audio_clks_init;
 extern spinlock_t aclk_lock;
 
+struct clk *aml_hifi_pll_claim(struct clk *clk, unsigned int freq);
+void aml_hifi_pll_release(struct clk *clk);
+
 struct clk_chipinfo {
 	/* force clock source as oscin(24M) */
 	bool force_oscin_fn;

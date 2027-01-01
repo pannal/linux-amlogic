@@ -42,6 +42,7 @@
 #include "spdif_match_table.c"
 #include "sharebuffer.h"
 #include "card.h"
+#include "audio_clks.h"
 #include "soft_locker.h"
 
 #define DRV_NAME "snd_spdif"
@@ -72,6 +73,8 @@ struct aml_spdif {
 	struct clk *gate_spdifin;
 	struct clk *gate_spdifout;
 	struct clk *sysclk;
+	/* what clk_spdifout runs from: sysclk or hifi_pll */
+	struct clk *clk_src;
 	struct clk *fixed_clk;
 	struct clk *clk_spdifin;
 	struct clk *clk_spdifout;
@@ -173,7 +176,7 @@ static void spdif_sharebuffer_prepare(struct snd_pcm_substream *substream,
 			);
 
 		ops->set_clks(p_spdif->samesource_sel,
-			p_spdif->sysclk,
+			p_spdif->clk_src,
 			p_spdif->sysclk_freq, 1);
 	}
 }
@@ -730,6 +733,10 @@ static int spdif_clk_set(struct snd_kcontrol *kcontrol,
 	 */
 	mpll_freq = sysclk * 4;
 	p_spdif->sysclk_freq = sysclk;
+	/* hifi_pll only has the nominal rates */
+	aml_hifi_pll_release(p_spdif->clk_spdifout);
+	p_spdif->clk_src = p_spdif->sysclk;
+	clk_set_parent(p_spdif->clk_spdifout, p_spdif->sysclk);
 	clk_set_rate(p_spdif->sysclk, mpll_freq);
 	clk_set_rate(p_spdif->clk_spdifout, p_spdif->sysclk_freq);
 	ret = clk_prepare_enable(p_spdif->sysclk);
@@ -1220,7 +1227,7 @@ static int aml_dai_spdif_startup(
 		ret = clk_prepare_enable(p_spdif->gate_spdifout);
 
 		/* clock parent */
-		ret = clk_set_parent(p_spdif->clk_spdifout, p_spdif->sysclk);
+		ret = clk_set_parent(p_spdif->clk_spdifout, p_spdif->clk_src);
 		if (ret) {
 			pr_err("Can't set clk_spdifout parent clock\n");
 			ret = PTR_ERR(p_spdif->clk_spdifout);
@@ -1228,7 +1235,7 @@ static int aml_dai_spdif_startup(
 		}
 
 		/* enable clock */
-		ret = clk_prepare_enable(p_spdif->sysclk);
+		ret = clk_prepare_enable(p_spdif->clk_src);
 		if (ret) {
 			pr_err("Can't enable pcm sysclk clock: %d\n", ret);
 			goto err;
@@ -1278,6 +1285,7 @@ static void aml_dai_spdif_shutdown(
 
 	/* disable clock and gate */
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		aml_hifi_pll_release(p_spdif->clk_spdifout);
 		if (p_spdif->clk_cont) {
 			pr_info("spdif_%s keep clk continuous\n",
 				(p_spdif->id == 0) ? "a":"b");
@@ -1589,16 +1597,21 @@ static void aml_set_spdifclk(struct aml_spdif *p_spdif)
 		}
 		mpll_freq = p_spdif->sysclk_freq * mul;
 
-		clk_set_rate(p_spdif->sysclk, mpll_freq);
+		p_spdif->clk_src = aml_hifi_pll_claim(p_spdif->clk_spdifout,
+						      p_spdif->sysclk_freq);
+		if (!p_spdif->clk_src) {
+			p_spdif->clk_src = p_spdif->sysclk;
+			clk_set_rate(p_spdif->sysclk, mpll_freq);
+		}
 		/*
 		clk_set_rate(p_spdif->clk_spdifout,
 			p_spdif->sysclk_freq);
 		*/
 		spdif_set_audio_clk(p_spdif->id,
-			p_spdif->sysclk,
+			p_spdif->clk_src,
 			p_spdif->sysclk_freq, 0);
 
-		ret = clk_prepare_enable(p_spdif->sysclk);
+		ret = clk_prepare_enable(p_spdif->clk_src);
 		if (ret) {
 			pr_err("Can't enable pcm sysclk clock: %d\n", ret);
 			return;
@@ -1611,9 +1624,9 @@ static void aml_set_spdifclk(struct aml_spdif *p_spdif)
 		pr_debug("\t set spdifout clk:%d, mpll:%d\n",
 			p_spdif->sysclk_freq,
 			mpll_freq);
-		pr_debug("\t get spdifout clk:%lu, mpll:%lu\n",
+		pr_debug("\t get spdifout clk:%lu, src:%lu\n",
 			clk_get_rate(p_spdif->clk_spdifout),
-			clk_get_rate(p_spdif->sysclk));
+			clk_get_rate(p_spdif->clk_src));
 	}
 }
 
@@ -1624,6 +1637,8 @@ static int aml_dai_set_spdif_sysclk(struct snd_soc_dai *cpu_dai,
 
 	p_spdif->sysclk_freq = freq;
 	aml_set_spdifclk(p_spdif);
+	if (!cpu_dai->active)
+		aml_hifi_pll_release(p_spdif->clk_spdifout);
 
 	return 0;
 }
@@ -1781,6 +1796,7 @@ static int aml_spdif_parse_of(struct platform_device *pdev)
 		dev_err(dev, "Can't retrieve sysclk clock\n");
 		return PTR_ERR(p_spdif->sysclk);
 	}
+	p_spdif->clk_src = p_spdif->sysclk;
 	/* spdif out clock */
 	p_spdif->clk_spdifout = devm_clk_get(dev, "clk_spdifout");
 	if (IS_ERR(p_spdif->clk_spdifout)) {
