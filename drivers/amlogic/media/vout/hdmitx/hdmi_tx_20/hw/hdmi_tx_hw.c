@@ -801,6 +801,20 @@ next:
 	return IRQ_HANDLED;
 }
 
+/* Observe the current connection without consuming a pending HPD event. */
+bool hdmitx_hpd_snapshot(struct hdmitx_dev *hdev, unsigned int *generation)
+{
+	unsigned long flags;
+	bool stable;
+
+	spin_lock_irqsave(&hpd_event_lock, flags);
+	*generation = hpd_generation;
+	stable = hdev->rhpd_state && !READ_ONCE(hdev->hpd_lock) &&
+		 !(hdev->hdmitx_event & (HDMI_TX_HPD_PLUGIN | HDMI_TX_HPD_PLUGOUT));
+	spin_unlock_irqrestore(&hpd_event_lock, flags);
+	return stable;
+}
+
 static irqreturn_t vsync_intr_handler(int irq, void *dev)
 {
 	struct hdmitx_dev *hdev = (struct hdmitx_dev *)dev;

@@ -42,6 +42,7 @@
 #define REG         "reg: "
 
 struct hdmitx_dev;
+bool hdmitx_hpd_snapshot(struct hdmitx_dev *hdev, unsigned int *generation);
 bool hdmitx_hpd_claim(struct hdmitx_dev *hdev, unsigned int *generation);
 bool hdmitx_hpd_current(struct hdmitx_dev *hdev, unsigned int generation,
 			bool publish);

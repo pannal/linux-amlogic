@@ -65,12 +65,12 @@ static uint32_t ddc_wait_complete(uint8_t slave, uint8_t offset_addr)
 	return !ret && !(status & (1 << 0));
 }
 
-static uint32_t ddc_write_1byte(uint8_t slave, uint8_t offset_addr,
+static uint32_t ddc_write_1byte_locked(uint8_t slave, uint8_t offset_addr,
 	uint8_t data)
 {
 	uint32_t st = 0;
 
-	mutex_lock(&ddc_mutex);
+	lockdep_assert_held(&ddc_mutex);
 	/* Discard completion/error left by the previous transfer. */
 	hdmitx_wr_reg(HDMITX_DWC_IH_I2CM_STAT0, 0x7);
 	hdmitx_wr_reg(HDMITX_DWC_I2CM_SLAVE, slave);
@@ -80,6 +80,16 @@ static uint32_t ddc_write_1byte(uint8_t slave, uint8_t offset_addr,
 	mdelay(2);
 	st = ddc_wait_complete(slave, offset_addr);
 
+	return st;
+}
+
+static uint32_t ddc_write_1byte(uint8_t slave, uint8_t offset_addr,
+	uint8_t data)
+{
+	uint32_t st;
+
+	mutex_lock(&ddc_mutex);
+	st = ddc_write_1byte_locked(slave, offset_addr, data);
 	mutex_unlock(&ddc_mutex);
 	return st;
 }
@@ -162,12 +172,12 @@ static uint32_t ddc_readext_1byte(uint8_t slave, uint8_t address, uint8_t *data)
 }
 #endif
 
-static uint32_t ddc_read_1byte(uint8_t slave, uint8_t offset_addr,
+static uint32_t ddc_read_1byte_locked(uint8_t slave, uint8_t offset_addr,
 	uint8_t *data)
 {
 	uint32_t st = 0;
 
-	mutex_lock(&ddc_mutex);
+	lockdep_assert_held(&ddc_mutex);
 	/* Discard completion/error left by the previous transfer. */
 	hdmitx_wr_reg(HDMITX_DWC_IH_I2CM_STAT0, 0x7);
 	hdmitx_wr_reg(HDMITX_DWC_I2CM_SLAVE, slave);
@@ -178,6 +188,16 @@ static uint32_t ddc_read_1byte(uint8_t slave, uint8_t offset_addr,
 	if (st)
 		*data = hdmitx_rd_reg(HDMITX_DWC_I2CM_DATAI);
 
+	return st;
+}
+
+static uint32_t ddc_read_1byte(uint8_t slave, uint8_t offset_addr,
+	uint8_t *data)
+{
+	uint32_t st;
+
+	mutex_lock(&ddc_mutex);
+	st = ddc_read_1byte_locked(slave, offset_addr, data);
 	mutex_unlock(&ddc_mutex);
 	return st;
 }
@@ -185,6 +205,48 @@ static uint32_t ddc_read_1byte(uint8_t slave, uint8_t offset_addr,
 static uint32_t hdcp_rd_bksv(uint8_t *data)
 {
 	return ddc_read_8byte(HDCP_SLAVE, HDCP14_BKSV, data);
+}
+
+/*
+ * Keep the original write on every modeset. Only recover a failed transfer
+ * to a receiver advertising SCDC. The DDC lock keeps a later TMDS_CFG write
+ * (including an explicit div40 request) from being overwritten by our retry.
+ */
+void scdc_config(struct hdmitx_dev *hdev)
+{
+	uint8_t want = hdev->para->tmds_clk_div40 ? 0x3 : 0;
+	unsigned int generation;
+	bool recover;
+	uint8_t cfg;
+
+	mutex_lock(&ddc_mutex);
+	recover = hdev->rxcap.scdc_present &&
+		  hdmitx_hpd_snapshot(hdev, &generation);
+	hdmitx_ddc_hw_op(DDC_MUX_DDC);
+	if (ddc_write_1byte_locked(SCDC_SLAVE, TMDS_CFG, want) || !recover)
+		goto out;
+
+	/* ERROR and DONE can arrive together even if the sink took the write. */
+	if (!hdmitx_hpd_current(hdev, generation, false))
+		goto out;
+	if (ddc_read_1byte_locked(SCDC_SLAVE, TMDS_CFG, &cfg) &&
+	    (cfg & 0x3) == want)
+		goto out;
+
+	/* One replay on mismatch or failed read. Verify even on a second NACK. */
+	if (!hdmitx_hpd_current(hdev, generation, false))
+		goto out;
+	ddc_write_1byte_locked(SCDC_SLAVE, TMDS_CFG, want);
+	if (!hdmitx_hpd_current(hdev, generation, false))
+		goto out;
+	if (!ddc_read_1byte_locked(SCDC_SLAVE, TMDS_CFG, &cfg))
+		pr_warn_ratelimited("SCDC: TMDS_CFG %#x unverified after retry\n",
+				    want);
+	else if ((cfg & 0x3) != want)
+		pr_warn_ratelimited("SCDC: TMDS_CFG %#x expected %#x after retry\n",
+				    cfg, want);
+out:
+	mutex_unlock(&ddc_mutex);
 }
 
 void scdc_rd_sink(uint8_t adr, uint8_t *val)

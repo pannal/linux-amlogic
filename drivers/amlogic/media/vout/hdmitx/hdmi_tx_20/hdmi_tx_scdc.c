@@ -21,12 +21,6 @@
 #include "hw/common.h"
 #include "hdmi_tx_calibration.h"
 
-void scdc_config(struct hdmitx_dev *hdev)
-{
-	/* TMDS 1/40 & Scramble */
-	scdc_wr_sink(TMDS_CFG, hdev->para->tmds_clk_div40 ? 0x3 : 0);
-}
-
 /* update CED, 10.4.1.8 */
 static int scdc_ced_cnt(struct hdmitx_dev *hdev)
 {

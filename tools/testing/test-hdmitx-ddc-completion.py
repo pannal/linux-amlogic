@@ -20,7 +20,7 @@ source = (args.source_file or args.source_root / 'drivers/amlogic/media/vout/hdm
 iopoll = (args.source_root / 'include/linux/iopoll.h').read_text()
 
 
-def function(signature):
+def function(signature, source=source):
     start = source.index(signature)
     return source[start:source.index('\n}', start) + 2] + '\n'
 
@@ -32,12 +32,17 @@ production = ''
 if 'static uint32_t ddc_wait_complete(' in source:
     production += function('static uint32_t ddc_wait_complete(')
 for name in ('ddc_write_1byte', 'ddc_read_1byte', 'ddc_read_8byte'):
+    if name + '_locked(' in source:
+        production += function('static uint32_t ' + name + '_locked(')
     production += function('static uint32_t ' + name + '(')
 
 production += function('void hdmitx_ddc_reactivate(' if 'void hdmitx_ddc_reactivate(' in source
                        else 'void edid_read_head_8bytes(')
 hardware = (args.hardware_source or args.source_root /
             'drivers/amlogic/media/vout/hdmitx/hdmi_tx_20/hw/hdmi_tx_hw.c').read_text()
+production += function('bool hdmitx_hpd_current(', hardware)
+production += function('bool hdmitx_hpd_snapshot(', hardware)
+production += function('void scdc_config(')
 start = hardware.index('\tcase MISC_I2C_REACTIVE:')
 reactive_case = hardware[start:hardware.index('\t\tbreak;', start) + len('\t\tbreak;')]
 production += '''
@@ -50,6 +55,7 @@ preamble = r'''
 #include <assert.h>
 #include <errno.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -61,7 +67,23 @@ enum { HDMITX_DWC_I2CM_SLAVE, HDMITX_DWC_I2CM_ADDRESS,
        HDMITX_DWC_I2CM_SS_SCL_HCNT_1 = 32, HDMITX_DWC_I2CM_SS_SCL_HCNT_0,
        HDMITX_DWC_A_HDCPCFG1, HDMITX_DWC_HDCP22REG_CTRL };
 enum { DDC_MUX_DDC, MISC_I2C_REACTIVE, EDID_SLAVE = 0x50 };
-struct hdmitx_dev { int unused; };
+enum { SCDC_SLAVE = 0x54, TMDS_CFG = 0x20, HPD_READ_HPD_GPIO = 1,
+       HDMI_TX_HPD_PLUGIN = 1, HDMI_TX_HPD_PLUGOUT = 2 };
+struct format { int tmds_clk_div40; };
+struct hdmitx_dev {
+    struct format *para;
+    struct { unsigned scdc_present:1; } rxcap;
+    int hpd_lock, rhpd_state, hpd_state, hdmitx_event;
+};
+static unsigned hpd_generation, pin, warnings, transfers, locks;
+static int spin, scdc, bounce, drop;
+static unsigned outcomes[4], config[2], expected;
+#define READ_ONCE(v) (v)
+#define spin_lock_irqsave(l,f) do { assert(!spin); spin=1; (f)=0; } while (0)
+#define spin_unlock_irqrestore(l,f) do { assert(spin); spin=0; (void)(f); } while (0)
+#define lockdep_assert_held(l) assert(locked)
+#define pr_warn_ratelimited(...) warnings++
+static int hdmitx_hpd_hw_op(int cmd) { assert(cmd == HPD_READ_HPD_GPIO); return pin; }
 static int64_t normal_clock_restored;
 static unsigned scl_high;
 static int ddc_mutex, locked, active, resets, reads, reports, failures, checks;
@@ -69,7 +91,7 @@ static unsigned status, completion_status, operation;
 static int64_t now, launched, complete_after;
 #define CHECK(x) do { checks++; if (!(x)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #x); failures++; } } while (0)
-static void mutex_lock(int *p) { (void)p; assert(!locked); locked = 1; }
+static void mutex_lock(int *p) { (void)p; assert(!locked); locked = 1; locks++; }
 static void mutex_unlock(int *p) { (void)p; assert(locked); CHECK(!active); locked = 0; }
 /* Completion belongs to the controller clock, not to status-register reads. */
 static void advance_time(int64_t us) {
@@ -94,6 +116,20 @@ static void pr_info(const char *format, ...) {
     reports++;
 }
 static void hdmitx_wr_reg(unsigned reg, unsigned val) {
+    if (scdc) {
+        assert(!spin && locked);
+        if (reg == HDMITX_DWC_I2CM_SLAVE) CHECK(val == SCDC_SLAVE);
+        if (reg == HDMITX_DWC_I2CM_ADDRESS) CHECK(val == TMDS_CFG);
+        if (reg == HDMITX_DWC_I2CM_DATAO) CHECK(val == expected);
+        if (reg == HDMITX_DWC_I2CM_OPERATION) {
+            assert(transfers < 4);
+            CHECK(val == (transfers % 2 ? 1U : 16U));
+            completion_status = outcomes[transfers++];
+            complete_after = completion_status ? 1000 : -1;
+            if (transfers == (unsigned)bounce) hpd_generation += 2;
+            if (transfers == (unsigned)drop) pin = 0;
+        }
+    }
     assert(locked); /* Clock changes belong to the same transaction. */
     if (reg == HDMITX_DWC_I2CM_SS_SCL_HCNT_1) { scl_high = (scl_high & 255) | (val << 8); return; }
     if (reg == HDMITX_DWC_I2CM_SS_SCL_HCNT_0) { scl_high = (scl_high & 0xff00) | val; return; }
@@ -111,7 +147,11 @@ static unsigned hdmitx_rd_reg(unsigned reg) {
     if (reg == HDMITX_DWC_IH_I2CM_STAT0) return status;
     reads++;
     CHECK(!active);
-    if (reg == HDMITX_DWC_I2CM_DATAI) return 0x5a;
+    if (reg == HDMITX_DWC_I2CM_DATAI) {
+        if (!scdc) return 0x5a;
+        assert(transfers == 2 || transfers == 4);
+        return config[transfers / 2 - 1];
+    }
     assert(reg >= HDMITX_DWC_I2CM_READ_BUFF0 && reg < HDMITX_DWC_I2CM_READ_BUFF0 + 8);
     return 0x60 + reg - HDMITX_DWC_I2CM_READ_BUFF0;
 }
@@ -153,6 +193,60 @@ static void check_data(int kind, const uint8_t *buf, int success) {
         CHECK(buf[i] == expected);
     }
     CHECK(!locked);
+}
+/* A mode switch may be in the plugin worker, before hpd_state is published. */
+static void tmds_case(struct hdmitx_dev dev, unsigned count, unsigned warn) {
+    setup(3, 0, 0);
+    pin = 1;
+    transfers = warnings = locks = 0;
+    scdc = 1;
+    scdc_config(&dev);
+    scdc = 0;
+    CHECK(transfers == count && warnings == warn);
+    CHECK(locks == 1 && !locked && !spin && !active && !status);
+    CHECK(!dev.hpd_state && now <= 4 * 22000);
+}
+static void test_tmds(int div40) {
+    struct format fmt = { div40 };
+    struct hdmitx_dev dev = { .para=&fmt, .rxcap.scdc_present=1, .rhpd_state=1 };
+    expected = div40 ? 3 : 0;
+    outcomes[0] = outcomes[1] = outcomes[2] = outcomes[3] = 2;
+    tmds_case(dev, 1, 0); /* no reads on a clean switch */
+    outcomes[0] = 3; /* ERROR and DONE */
+    config[0] = expected | 0xfc;
+    tmds_case(dev, 2, 0); /* accepted despite the bus error */
+    config[0] = expected ^ 1;
+    config[1] = expected;
+    tmds_case(dev, 4, 0);
+    outcomes[2] = 1;
+    tmds_case(dev, 4, 0); /* final read decides even if retry failed */
+    config[1] = expected ^ 2;
+    tmds_case(dev, 4, 1);
+    outcomes[3] = 3;
+    tmds_case(dev, 4, 1);
+    outcomes[1] = 1; /* unavailable is never a successful read of zero */
+    tmds_case(dev, 4, 1);
+    outcomes[2] = outcomes[3] = 2;
+    config[1] = expected;
+    tmds_case(dev, 4, 0); /* read failed, verified after replay */
+    outcomes[0] = 0; /* controller timeout, retry after abort */
+    tmds_case(dev, 4, 0);
+    CHECK(resets == 1);
+    outcomes[0] = outcomes[1] = outcomes[2] = outcomes[3] = 0;
+    tmds_case(dev, 4, 1);
+    CHECK(resets == 4);
+    for (int i=1; i<=3; i++) {
+        bounce=i; tmds_case(dev, i, 0); bounce=0;
+        drop=i; tmds_case(dev, i, 0); drop=0;
+    }
+    dev.hdmitx_event = HDMI_TX_HPD_PLUGIN; tmds_case(dev, 1, 0);
+    dev.hdmitx_event = HDMI_TX_HPD_PLUGOUT; tmds_case(dev, 1, 0);
+    dev.hdmitx_event = 0;
+    dev.rhpd_state = 0; tmds_case(dev, 1, 0);
+    dev.rhpd_state = 1;
+    dev.hpd_lock = 1; tmds_case(dev, 1, 0);
+    dev.hpd_lock = 0;
+    dev.rxcap.scdc_present = 0; tmds_case(dev, 1, 0);
 }
 int main(void) {
     int kind, delay, stale, failed;
@@ -222,6 +316,8 @@ int main(void) {
             }
         }
     }
+    test_tmds(0);
+    test_tmds(1);
     printf("DDC completion: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
