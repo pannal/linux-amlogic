@@ -72,6 +72,7 @@ static char mp_comp[DV5_COMP_CAPACITY];
 struct dv5_last_cp {
 	enum signal_format_enum in, out;
 	u32 use_ll, ll_rgb, width, height, vsvdb_len;
+	u32 vout_width, vout_height;
 	int priority;
 	unsigned char vsvdb[sizeof(((struct dovi_setting_s *)0)->vsvdb_tbl)];
 };
@@ -168,6 +169,8 @@ static void cp_forget(void)
 	last_cp.priority = -1;
 	last_cp.width = 0;
 	last_cp.height = 0;
+	last_cp.vout_width = 0;
+	last_cp.vout_height = 0;
 }
 
 static bool blob_get(void) { return blob_funcs && blob_owner && try_module_get(blob_owner); }
@@ -307,9 +310,10 @@ static int cp_adapter(enum signal_format_enum in_format, enum signal_format_enum
 
 	dvshim_dbg(
 	    DVSHIM_CP,
-	    "cp in=%d out=%d el=%d bd=%d %ux%u md=%d cmp=%d pri=%d vsvdb=%d ll=%d gfmt=%d gbd=%d\n",
+	    "cp in=%d out=%d el=%d bd=%d %ux%u vout=%ux%u md=%d cmp=%d pri=%d vsvdb=%d ll=%d gfmt=%d gbd=%d\n",
 	    in_format, out_format, vid->el_flag, set_bit_depth, vid->video_width, vid->video_height,
-	    in_md_size, in_comp_size, set_priority, m->vsvdb_len, m->use_ll_flag, output->g_format,
+	    m->vout_width, m->vout_height, in_md_size, in_comp_size, set_priority, m->vsvdb_len,
+	    m->use_ll_flag, output->g_format,
 	    output->g_bitdepth);
 
 	need_reset = in_format != last_cp.in || out_format != last_cp.out ||
@@ -318,8 +322,19 @@ static int cp_adapter(enum signal_format_enum in_format, enum signal_format_enum
 		     memcmp(m->vsvdb_tbl, last_cp.vsvdb, m->vsvdb_len) ||
 		     (int)set_priority != last_cp.priority || vid->video_width != last_cp.width ||
 		     vid->video_height != last_cp.height;
+	/* The first LL frame can run at the GUI resolution. Reinitialise
+	 * display management once the new output geometry takes effect,
+	 * even when the video dimensions have stayed the same.
+	 */
+	if (out_format == FORMAT_DOVI && m->use_ll_flag &&
+	    (m->vout_width != last_cp.vout_width || m->vout_height != last_cp.vout_height)) {
+		m->mode_changed = 1;
+		need_reset = true;
+	}
 	if (need_reset)
 		cp_send_reset();
+	last_cp.vout_width = m->vout_width;
+	last_cp.vout_height = m->vout_height;
 	last_cp.in = in_format;
 	last_cp.out = out_format;
 	last_cp.use_ll = m->use_ll_flag;

@@ -226,6 +226,31 @@ static void test_cp(void) {
  assert(cp_adapter(FORMAT_INVALID,FORMAT_DOVI,NULL,0,NULL,0,V_PRIORITY,0,0,0,0,0,0,0,1,NULL,&s)==-1);
  assert(last_cp.in==FORMAT_INVALID);assert(fake_owner.refs==0);
 }
+static void test_ll_modeset(void) {
+ struct dovi_setting_s s={0};
+ unsigned n=cp_resets;
+ setup_mock();mp_attached=true;cp_ret=0;
+ s.video_width=1920U<<16;s.video_height=1080U<<16;s.g_bitdepth=8;
+ s.use_ll_flag=1;s.vout_width=3840;s.vout_height=2160;
+ n++;assert(call_cp(&s)==0 && cp_resets==n);
+ assert(call_cp(&s)==0 && cp_resets==n);
+ /* Same 1080p video, GUI to playback and back. The caller owns mode_changed. */
+ s.vout_width=1920;s.vout_height=1080;
+ n++;assert(call_cp(&s)==0 && cp_resets==n);
+ assert(shim_m_setting.mode_changed && !s.mode_changed);
+ assert(call_cp(&s)==0 && cp_resets==n && !shim_m_setting.mode_changed);
+ s.vout_width=3840;
+ n++;assert(call_cp(&s)==0 && cp_resets==n);
+ s.vout_height=2160;
+ n++;assert(call_cp(&s)==0 && cp_resets==n);
+ assert(call_cp(&s)==0 && cp_resets==n);
+ /* The extra reset is local to LL. */
+ s.use_ll_flag=0;
+ n++;assert(call_cp(&s)==0 && cp_resets==n);
+ s.vout_width=1920;s.vout_height=1080;
+ assert(call_cp(&s)==0 && cp_resets==n && !shim_m_setting.mode_changed);
+ assert(fake_owner.refs==0);
+}
 static void test_mp(void) {
  static char comp[32784],md[4096];char src[8]={0};int cl=77,ml=88;unsigned n;
  setup_mock();assert(mp_reset_adapter(1)==-ENODEV);
@@ -473,7 +498,7 @@ static void test_cfi(void) {
 }
 int main(void) {
  assert(dv_compat_shim_init()==0);assert(dv5_stack_chk_guard && !(dv5_stack_chk_guard&0xff));
- test_cp();test_mp();test_transitions();test_registration();test_graphics_protocol();test_graphics_registration();test_cfi();
+ test_cp();test_ll_modeset();test_mp();test_transitions();test_registration();test_graphics_protocol();test_graphics_registration();test_cfi();
  puts("PASS: CP error/output/range contracts, sleepable parser lifetime/attach/reset/length guards, transactional registration, strict CFI and fatal failure hooks; actual shim graphics capability/request/ACK/CONST/L11 isolation/error contracts (driver services mocked)");
  return 0;
 }
