@@ -20,6 +20,7 @@
 #include "../hdmi_tx_hdr10_limits.h"
 #include <linux/types.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/fs.h>
@@ -2185,6 +2186,11 @@ static void hdmitx_set_scdc(struct hdmitx_dev *hdev)
 static void hdmitx_set_enc_hw(struct hdmitx_dev *hdev, bool defer_mux)
 {
 	unsigned int data32 = 0;
+	bool hdmi4k_420;
+	u64 fmt_stamp;
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+	unsigned long fmt_flags;
+#endif
 
 	set_vmode_enc_hw(hdev);
 
@@ -2224,6 +2230,11 @@ static void hdmitx_set_enc_hw(struct hdmitx_dev *hdev, bool defer_mux)
 			hdmi_tvenc_set(hdev->cur_video_param, defer_mux);
 		}
 	}
+	hdmi4k_420 = is_hdmi4k_420(hdev->cur_VIC);
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+	/* No encoder setup, sleeping calls or packet callbacks under this lock. */
+	spin_lock_irqsave(&dv_hdmi_fmt_lock, fmt_flags);
+#endif
 	/* [ 3: 2] chroma_dnsmp. 0=use pixel 0; 1=use pixel 1; 2=use average. */
 	/*	   Pixel 0: HDMI 4:2:2 and 4:2:0 chroma is co-sited with the */
 	/*	   even pixel, the average would sit half a pixel right. */
@@ -2237,7 +2248,7 @@ static void hdmitx_set_enc_hw(struct hdmitx_dev *hdev, bool defer_mux)
 		hd_set_reg_bits(P_VPU_HDMI_FMT_CTRL, 2, 0, 2);
 		hd_set_reg_bits(P_VPU_HDMI_SETTING, 0, 4, 4);
 		hd_set_reg_bits(P_VPU_HDMI_SETTING, 1, 8, 1);
-		if ((is_hdmi4k_420(hdev->cur_VIC)) &&
+		if (hdmi4k_420 &&
 		    hdev->chip_type >= MESON_CPU_ID_TM2B)
 			hd_set_reg_bits(P_VPU_HDMI_SETTING, 0, 8, 1);
 	}
@@ -2304,6 +2315,13 @@ static void hdmitx_set_enc_hw(struct hdmitx_dev *hdev, bool defer_mux)
 		}
 	break;
 	}
+	fmt_stamp = ktime_get_ns();
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+	spin_unlock_irqrestore(&dv_hdmi_fmt_lock, fmt_flags);
+#endif
+	pr_debug("hdmitx: HDMI fmt programmed @%llu ns: cs=%u depth=%u dither=0\n",
+		(unsigned long long)fmt_stamp, hdev->para->cs,
+		hdev->cur_video_param->color_depth);
 }
 
 static bool hdmitx_uses_encp(enum hdmi_vic vic)
