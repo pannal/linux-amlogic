@@ -21,6 +21,7 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/fs.h>
 #include <linux/uaccess.h>
 #include <linux/io.h>
@@ -69,6 +70,7 @@
 #include "../../common/vfm/vframe_aux.h"
 
 DEFINE_SPINLOCK(dovi_lock);
+DEFINE_SPINLOCK(dv_hdmi_fmt_lock);
 
 static unsigned int dolby_vision_probe_ok;
 static const struct dolby_vision_func_s *p_funcs_stb;
@@ -473,6 +475,9 @@ MODULE_PARM_DESC(xbmc_aml_linux_force_422, "\n xbmc_aml_linux_force_422\n");
 static bool xbmc_dv_deep_color;
 module_param(xbmc_dv_deep_color, bool, 0664);
 MODULE_PARM_DESC(xbmc_dv_deep_color, "\n xbmc_dv_deep_color\n");
+
+/* Set only while DV turn-on has enabled the HDMI TX 12->10 dither bit. */
+static bool dv_hdmi_dither_on;
 
 bool xbmc_dv_non_ipt; // extern
 module_param(xbmc_dv_non_ipt, bool, 0664);
@@ -2923,6 +2928,38 @@ static inline void destroy_context(void)
 	dv_retire_new();
 }
 
+/*
+ * Never queue either edge: RDMA snapshots the entire format word and can
+ * restore stale HDMI state after a modeset or a rapid DV stop. This lock
+ * also covers HDMI's format sequence; the rest of DV still uses RDMA.
+ */
+static void dv_set_hdmi_dither(bool enable)
+{
+	unsigned long flags;
+	u32 old, value;
+	u64 stamp = 0;
+	bool trace = READ_ONCE(debug_dolby);
+
+	spin_lock_irqsave(&dv_hdmi_fmt_lock, flags);
+	if (!enable && !dv_hdmi_dither_on) {
+		spin_unlock_irqrestore(&dv_hdmi_fmt_lock, flags);
+		pr_dolby_dbg("HDMI fmt stop: 0x2743 untouched\n");
+		return;
+	}
+	old = READ_VPP_REG(VPU_HDMI_FMT_CTRL);
+	value = (old & ~BIT(4)) | (enable ? BIT(4) : 0);
+	WRITE_VPP_REG(VPU_HDMI_FMT_CTRL, value);
+	dv_hdmi_dither_on = enable;
+	if (trace)
+		stamp = ktime_get_ns();
+	spin_unlock_irqrestore(&dv_hdmi_fmt_lock, flags);
+
+	if (trace)
+		pr_dolby_dbg("HDMI fmt %s @%llu ns: old=%08x written=%08x\n",
+			enable ? "enable" : "stop",
+			(unsigned long long)stamp, old, value);
+}
+
 static u32 dolby_ctrl_backup = 0x22000;
 static u32 viu_misc_ctrl_backup;
 static u32 vpp_matrix_backup;
@@ -3089,8 +3126,9 @@ void enable_dolby_vision(int enable)
 
 				if (xbmc_dv_deep_color &&
 				    dolby_vision_mode != DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL &&
-				    dolby_vision_mode != DOLBY_VISION_OUTPUT_MODE_IPT)
-					VSYNC_WR_DV_REG_BITS(VPU_HDMI_FMT_CTRL, 1, 4, 1);
+				    dolby_vision_mode != DOLBY_VISION_OUTPUT_MODE_IPT) {
+					dv_set_hdmi_dither(true);
+				}
 
 				last_dolby_vision_ll_policy = dolby_vision_ll_policy;
 				pr_dolby_dbg("Dolby Vision G12a turn on%s\n", dolby_vision_core1_on ? ", core1 on" : "");
@@ -3269,10 +3307,10 @@ void enable_dolby_vision(int enable)
 					dv_mem_power_off(VPU_DOLBY0);
 				}
 
-				if (xbmc_dv_deep_color) {
+				if (xbmc_dv_deep_color)
 					VSYNC_WR_DV_REG_BITS(VPP_DOLBY_CTRL, 1, 12, 1);
-					VSYNC_WR_DV_REG_BITS(VPU_HDMI_FMT_CTRL, 0, 4, 1);
-				}
+
+				dv_set_hdmi_dither(false);
 
 				pr_dolby_dbg("Dolby Vision G12a turn off\n");
 

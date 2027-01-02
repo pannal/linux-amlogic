@@ -30,6 +30,11 @@
 #include <linux/amlogic/media/vout/vout_notify.h>
 #include <linux/spinlock.h>
 
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+/* Built-in DV/HDMI format writers only; not exported to diagnostic modules. */
+extern spinlock_t dv_hdmi_fmt_lock;
+#endif
+
 #define DEVICE_NAME "amhdmitx"
 
 /* HDMITX driver version */
